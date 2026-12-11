@@ -1,3 +1,6 @@
+use crate::OwnerHold;
+use crate::OwnerMutation;
+use crate::{OwnerRefusal, OwnerReply, OwnerRequest};
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     sync::Arc,
@@ -14,10 +17,7 @@ use logkeeper_contract::{
 };
 
 use super::{STORE_VERSION, VERSION};
-use crate::segment::{
-    AdvanceHold, Event, Fencing, MAX_RECORDS, OwnerMutation, SegRefusal, SegReply, SegRequest,
-    SegState,
-};
+use crate::segment::{Event, Fencing, MAX_RECORDS, SegRefusal, SegReply, SegRequest, SegState};
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -399,14 +399,14 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             if delivered.is_some() && cursor.is_none() {
                 return None;
             }
-            SegRequest::ReadAdvances {
+            SegRequest::Owner(OwnerRequest::Read {
                 stream,
-                view,
+                epoch: view,
                 cursor,
                 delivered,
                 interval,
                 limit,
-            }
+            })
         }
         17 => {
             let scope = input.scope()?;
@@ -416,18 +416,18 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
                 return None;
             }
             let held = (0..count).map(|_| input.stream()).collect::<Option<_>>()?;
-            SegRequest::AdvanceRoutes {
+            SegRequest::Owner(OwnerRequest::Routes {
                 scope,
                 interval,
                 held,
-            }
+            })
         }
-        18 => SegRequest::AdvanceReplayVector {
+        18 => SegRequest::Owner(OwnerRequest::ReplayCursor {
             cursor: input.cursor()?,
-        },
-        19 => SegRequest::ReplayAdvances {
+        }),
+        19 => SegRequest::Owner(OwnerRequest::Replay {
             stream: input.stream()?,
-            view: input.u64()?,
+            epoch: input.u64()?,
             interval: input.range()?,
             after: input.vector()?,
             through: input.vector()?,
@@ -437,12 +437,12 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
                 None
             },
             limit: input.u32()?,
-        },
-        16 => SegRequest::AdvancePosition {
+        }),
+        16 => SegRequest::Owner(OwnerRequest::Tail {
             stream: input.stream()?,
-            view: input.u64()?,
+            epoch: input.u64()?,
             hold: if input.flag()? {
-                Some(AdvanceHold {
+                Some(OwnerHold {
                     generation: input.u128()?,
                     seq: input.u64()?,
                     bound_ms: input.u32()?,
@@ -450,10 +450,10 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             } else {
                 None
             },
-        },
-        14 => SegRequest::OwnerAdvance {
+        }),
+        14 => SegRequest::Owner(OwnerRequest::Apply {
             stream: input.stream()?,
-            view: input.u64()?,
+            epoch: input.u64()?,
             mutation: match input.u8()? {
                 1 => OwnerMutation::Backfill {
                     source: input.incarnation()?,
@@ -492,7 +492,7 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
                 },
                 _ => return None,
             },
-        },
+        }),
         _ => return None,
     };
     input.done(request)
@@ -527,9 +527,9 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
         20 => SegRefusal::PlainRootMismatch {
             seal: input.seal()?,
         },
-        21 => SegRefusal::CursorExpired {
+        21 => SegRefusal::Owner(OwnerRefusal::CursorExpired {
             floor: input.cursor()?,
-        },
+        }),
         22 => SegRefusal::Busy,
         23 => SegRefusal::PeerExpired,
         24 => SegRefusal::Stopping,
@@ -577,7 +577,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             at_us: input.u64()? as i64,
             signature: input.signature()?,
         }),
-        0x8C => SegReply::OwnerPage(input.owner_page()?),
+        0x8C => SegReply::Owner(OwnerReply::Page(input.owner_page()?)),
         0x8F => {
             let view = input.u64()?;
             let count = input.u32()? as usize;
@@ -601,9 +601,9 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
                     owners,
                 });
             }
-            SegReply::AdvanceRoutes(AdvanceRouting { view, routes })
+            SegReply::Owner(OwnerReply::Routes(AdvanceRouting { view, routes }))
         }
-        0x8E => SegReply::AdvanceLoad(RangeTraffic {
+        0x8E => SegReply::Owner(OwnerReply::Load(RangeTraffic {
             hot_key: if input.flag()? {
                 Some(input.feed_key()?)
             } else {
@@ -615,8 +615,8 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             } else {
                 None
             },
-        }),
-        0x90 => SegReply::AdvanceReplayVector(input.vector()?),
+        })),
+        0x90 => SegReply::Owner(OwnerReply::ReplayCursor(input.vector()?)),
         0x91 => {
             let more = input.flag()?;
             let count = input.u32()?;
@@ -634,15 +634,15 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
                     })
                 })
                 .collect::<Option<_>>()?;
-            SegReply::AdvanceReplayPage(AdvanceReplayPage { changes, more })
+            SegReply::Owner(OwnerReply::ReplayPage(AdvanceReplayPage { changes, more }))
         }
-        0x8D => SegReply::AdvancePosition(input.cursor()?),
-        0x92 => SegReply::AdvanceElapsed,
+        0x8D => SegReply::Owner(OwnerReply::Tail(input.cursor()?)),
+        0x92 => SegReply::Owner(OwnerReply::Elapsed),
         0x8A => SegReply::PlainBatch(PlainBatch {
             seal: input.seal()?,
             commits: input.commits()?,
         }),
-        0x8B => SegReply::OwnerAdvanced { seq: input.u64()? },
+        0x8B => SegReply::Owner(OwnerReply::Applied { seq: input.u64()? }),
         _ => return None,
     };
     input.done(reply)

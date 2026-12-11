@@ -1,3 +1,4 @@
+use logkeeper_proto::{OwnerRefusal, OwnerReply, OwnerRequest};
 use std::time::Duration;
 
 use logkeeper_contract::{
@@ -5,7 +6,7 @@ use logkeeper_contract::{
     FeedKeyRange, HeldAdvance, KeeperId, MAX_ADVANCE_HOLD_MS, MAX_ADVANCES, OwnerCursor, OwnerPage,
     OwnerReadError, PoolFeed, ReadResult, Refusal, Scope,
 };
-use logkeeper_proto::{AdvanceHold, SegRefusal, SegReply, SegRequest};
+use logkeeper_proto::{OwnerHold, SegRefusal, SegReply, SegRequest};
 
 use crate::read_advance_owners;
 
@@ -34,13 +35,13 @@ impl PoolFeed for Log {
             self.check_advance_scope(stream)?;
             read_advance_owners(stream, owners, &stream.range, None, 1, |owner, _, _| {
                 Box::pin(async move {
-                    let request = SegRequest::AdvancePosition {
+                    let request = SegRequest::Owner(OwnerRequest::Tail {
                         stream: stream.clone(),
-                        view,
+                        epoch: view,
                         hold: None,
-                    };
+                    });
                     match self.call(owner, request).await {
-                        Ok(SegReply::AdvancePosition(next)) => Ok(OwnerPage {
+                        Ok(SegReply::Owner(OwnerReply::Tail(next))) => Ok(OwnerPage {
                             entries: Vec::new(),
                             next,
                             complete_through: None,
@@ -71,21 +72,21 @@ impl PoolFeed for Log {
                 let hold_ms = u32::try_from(remaining.as_millis())
                     .unwrap_or(u32::MAX)
                     .min(MAX_ADVANCE_HOLD_MS);
-                let request = SegRequest::AdvancePosition {
+                let request = SegRequest::Owner(OwnerRequest::Tail {
                     stream: cursor.stream.clone(),
-                    view,
-                    hold: Some(AdvanceHold::after(cursor, hold_ms)),
-                };
+                    epoch: view,
+                    hold: Some(OwnerHold::after(cursor, hold_ms)),
+                });
                 let hold = Duration::from_millis(u64::from(hold_ms));
                 match self.call_held(cursor.owner, request, hold).await {
-                    Ok(SegReply::AdvancePosition(tail))
+                    Ok(SegReply::Owner(OwnerReply::Tail(tail)))
                         if tail.stream == cursor.stream
                             && tail.owner == cursor.owner
                             && (tail.generation != cursor.generation || tail.seq >= cursor.seq) =>
                     {
                         return Ok(HeldAdvance::Advanced { tail });
                     }
-                    Ok(SegReply::AdvanceElapsed) => {
+                    Ok(SegReply::Owner(OwnerReply::Elapsed)) => {
                         if hold_ms == 0 || tokio::time::Instant::now() >= deadline {
                             return Ok(HeldAdvance::Elapsed);
                         }
@@ -109,11 +110,11 @@ impl Log {
             cell: self.heads.cell.clone(),
             pool: self.heads.pool.clone(),
         };
-        let request = SegRequest::AdvanceRoutes {
+        let request = SegRequest::Owner(OwnerRequest::Routes {
             scope,
             interval: interval.clone(),
             held: held.to_vec(),
-        };
+        });
         let seeds: Vec<_> = self
             .segments
             .io
@@ -127,7 +128,7 @@ impl Log {
         let mut failure = OwnerReadError::Unavailable;
         for keeper in seeds {
             match self.call(keeper, request.clone()).await {
-                Ok(SegReply::AdvanceRoutes(routes)) => return Ok(routes),
+                Ok(SegReply::Owner(OwnerReply::Routes(routes))) => return Ok(routes),
                 reply => match read_error(reply) {
                     OwnerReadError::Busy => failure = OwnerReadError::Busy,
                     OwnerReadError::Invalid => return Err(Refusal::Corrupted),
@@ -157,16 +158,16 @@ impl Log {
             limit,
             |owner, cursor, limit| {
                 Box::pin(async move {
-                    let request = SegRequest::ReadAdvances {
+                    let request = SegRequest::Owner(OwnerRequest::Read {
                         stream: stream.clone(),
-                        view,
+                        epoch: view,
                         cursor: cursor.cloned(),
                         delivered: delivered.cloned(),
                         interval: interval.clone(),
                         limit: limit as u32,
-                    };
+                    });
                     match self.call(owner, request).await {
-                        Ok(SegReply::OwnerPage(page))
+                        Ok(SegReply::Owner(OwnerReply::Page(page)))
                             if delivered.is_none_or(|vector| {
                                 page.entries.iter().all(|entry| {
                                     vector
@@ -177,9 +178,9 @@ impl Log {
                         {
                             Ok(page)
                         }
-                        Ok(SegReply::Refused(SegRefusal::CursorExpired { floor })) => {
-                            Err(OwnerReadError::CursorExpired { floor })
-                        }
+                        Ok(SegReply::Refused(SegRefusal::Owner(OwnerRefusal::CursorExpired {
+                            floor,
+                        }))) => Err(OwnerReadError::CursorExpired { floor }),
                         reply => Err(read_error(reply)),
                     }
                 })
@@ -194,15 +195,15 @@ impl Log {
         match self
             .call(
                 cursor.owner,
-                SegRequest::AdvanceReplayVector {
+                SegRequest::Owner(OwnerRequest::ReplayCursor {
                     cursor: cursor.clone(),
-                },
+                }),
             )
             .await
         {
-            Ok(SegReply::AdvanceReplayVector(vector)) => Ok(vector),
+            Ok(SegReply::Owner(OwnerReply::ReplayCursor(vector))) => Ok(vector),
             Ok(SegReply::Refused(SegRefusal::NotFound)) => Err(Refusal::NotFound),
-            Ok(SegReply::Refused(SegRefusal::CursorExpired { floor }))
+            Ok(SegReply::Refused(SegRefusal::Owner(OwnerRefusal::CursorExpired { floor })))
                 if floor.stream == cursor.stream
                     && floor.owner == cursor.owner
                     && floor.generation == cursor.generation
@@ -230,17 +231,17 @@ impl Log {
         let mut expired = None;
         let mut unavailable = None;
         for &owner in owners {
-            let request = SegRequest::ReplayAdvances {
+            let request = SegRequest::Owner(OwnerRequest::Replay {
                 stream: stream.clone(),
-                view,
+                epoch: view,
                 interval: interval.clone(),
                 after: after.clone(),
                 through: through.clone(),
                 point,
                 limit: limit as u32,
-            };
+            });
             match self.call(owner, request).await {
-                Ok(SegReply::AdvanceReplayPage(page)) => {
+                Ok(SegReply::Owner(OwnerReply::ReplayPage(page))) => {
                     let mut prior = point;
                     if page.changes.len() > limit || page.more && page.changes.len() < limit {
                         return Err(Refusal::Corrupted);
@@ -261,7 +262,7 @@ impl Log {
                     }
                     return Ok(page);
                 }
-                Ok(SegReply::Refused(SegRefusal::CursorExpired { floor }))
+                Ok(SegReply::Refused(SegRefusal::Owner(OwnerRefusal::CursorExpired { floor })))
                     if floor.owner == owner && floor.stream == *stream =>
                 {
                     expired.get_or_insert(floor);

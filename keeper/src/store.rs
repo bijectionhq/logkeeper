@@ -15,6 +15,7 @@ mod source_wal;
 mod wal;
 mod witness;
 
+use logkeeper_proto::OwnerRequest;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -206,16 +207,27 @@ impl SegmentStore {
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         match request {
             SegRequest::Witness { cell, nonce } => self.witness(caller, &cell, &nonce),
-            SegRequest::OwnerAdvance {
+            SegRequest::Owner(request) => self.owner_request(caller, request),
+            SegRequest::Query { .. }
+            | SegRequest::Read { .. }
+            | SegRequest::Describe { .. }
+            | SegRequest::PlainBatch { .. } => Ok(self.commit.read(caller, request)),
+            _ => self.commit.decide(caller, request),
+        }
+    }
+
+    fn owner_request(&self, caller: &Caller, request: OwnerRequest) -> io::Result<SegReply> {
+        match request {
+            OwnerRequest::Apply {
                 stream,
-                view,
+                epoch,
                 mutation,
             } => self
                 .owner_journals
-                .receive(caller, stream, view, mutation, (self.clock)()),
-            SegRequest::ReadAdvances {
+                .receive(caller, stream, epoch, mutation, (self.clock)()),
+            OwnerRequest::Read {
                 stream,
-                view,
+                epoch,
                 cursor,
                 delivered,
                 interval,
@@ -223,26 +235,26 @@ impl SegmentStore {
             } => self.owner_journals.page(
                 caller,
                 stream,
-                view,
+                epoch,
                 cursor.as_ref(),
                 delivered.as_ref(),
                 &interval,
                 limit as usize,
                 (self.clock)(),
             ),
-            SegRequest::AdvanceRoutes {
+            OwnerRequest::Routes {
                 scope,
                 interval,
                 held,
             } => Ok(self
                 .owner_journals
                 .routing(caller, &scope, &interval, &held)),
-            SegRequest::AdvanceReplayVector { cursor } => {
+            OwnerRequest::ReplayCursor { cursor } => {
                 self.owner_journals.replay_vector(caller, cursor)
             }
-            SegRequest::ReplayAdvances {
+            OwnerRequest::Replay {
                 stream,
-                view,
+                epoch,
                 interval,
                 after,
                 through,
@@ -251,7 +263,7 @@ impl SegmentStore {
             } => self.owner_journals.replay_page(
                 caller,
                 stream,
-                view,
+                epoch,
                 &interval,
                 &after,
                 &through,
@@ -259,15 +271,13 @@ impl SegmentStore {
                 limit as usize,
                 (self.clock)(),
             ),
-            SegRequest::AdvancePosition { stream, view, hold } => {
-                self.owner_journals
-                    .position(caller, stream, view, hold.as_ref(), (self.clock)())
-            }
-            SegRequest::Query { .. }
-            | SegRequest::Read { .. }
-            | SegRequest::Describe { .. }
-            | SegRequest::PlainBatch { .. } => Ok(self.commit.read(caller, request)),
-            _ => self.commit.decide(caller, request),
+            OwnerRequest::Tail {
+                stream,
+                epoch,
+                hold,
+            } => self
+                .owner_journals
+                .position(caller, stream, epoch, hold.as_ref(), (self.clock)()),
         }
     }
 
@@ -278,11 +288,11 @@ impl SegmentStore {
     /// other request is [`SegmentStore::step`]'s answer.
     pub fn hold(&self, caller: &Caller, request: SegRequest) -> io::Result<Held> {
         match request {
-            SegRequest::AdvancePosition {
+            SegRequest::Owner(OwnerRequest::Tail {
                 stream,
-                view,
+                epoch: view,
                 hold: Some(hold),
-            } => self
+            }) => self
                 .owner_journals
                 .hold(caller, stream, view, &hold, (self.clock)()),
             request => self.step(caller, request).map(Held::Answer),

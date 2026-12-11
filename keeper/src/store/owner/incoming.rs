@@ -1,3 +1,4 @@
+use logkeeper_proto::{OwnerRefusal, OwnerReply};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::io;
@@ -9,7 +10,7 @@ use logkeeper_contract::{
     KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, RangeTraffic, Scope, SourceIncarnation,
     root_digest,
 };
-use logkeeper_proto::{AdvanceHold, OwnerMutation, SegRefusal, SegReply, ViewSnapshot};
+use logkeeper_proto::{OwnerHold, OwnerMutation, SegRefusal, SegReply, ViewSnapshot};
 use parking_lot::Mutex;
 
 use super::holds::{AdvanceWake, Holds, MAX_HELD_ADVANCES, Refused};
@@ -211,7 +212,7 @@ impl OwnerJournals {
                     generation: *generation,
                 })
             {
-                return Ok(SegReply::OwnerAdvanced { seq: 0 });
+                return Ok(SegReply::Owner(OwnerReply::Applied { seq: 0 }));
             }
             return Ok(SegReply::Refused(SegRefusal::Busy));
         }
@@ -275,9 +276,9 @@ impl OwnerJournals {
             return Ok(SegReply::Refused(SegRefusal::Busy));
         }
         if matches!(mutation, OwnerMutation::Load) {
-            return Ok(SegReply::AdvanceLoad(
+            return Ok(SegReply::Owner(OwnerReply::Load(
                 self.traffic.lock().read(&stream, now_us),
-            ));
+            )));
         }
         self.with_journal(stream.clone(), |journal| {
             if let Some(oldest) = self.views.oldest_readable(&stream.scope, now_us) {
@@ -318,7 +319,7 @@ impl OwnerJournals {
             };
             let watermark = matches!(mutation, OwnerMutation::Watermark { .. });
             let reply = apply(journal, mutation, now_us, view)?;
-            if watermark && matches!(reply, SegReply::OwnerAdvanced { .. }) {
+            if watermark && matches!(reply, SegReply::Owner(OwnerReply::Applied { .. })) {
                 journal.state.bind_view_members(view, &access.members);
             }
             if let Some(key) = key
@@ -374,21 +375,23 @@ impl OwnerJournals {
                     .state
                     .read_page(cursor, delivered, interval, limit, Some(complete))
             })();
-            let reply = page.map_or_else(replay_refusal, SegReply::OwnerPage);
+            let reply = page.map_or_else(replay_refusal, |value| {
+                SegReply::Owner(OwnerReply::Page(value))
+            });
             self.catch_up_on_busy(stream, view, journal.state.generation(), &reply);
             Ok(reply)
         })
     }
 
     /// The owner's tail of `stream`, decided at once. A `hold` whose
-    /// position the tail does not pass answers [`SegReply::AdvanceElapsed`]:
+    /// position the tail does not pass answers [`OwnerReply::Elapsed`]:
     /// there is no time left to wait.
     pub(in crate::store) fn position(
         &self,
         caller: &Caller,
         stream: AdvanceStream,
         view: u64,
-        hold: Option<&AdvanceHold>,
+        hold: Option<&OwnerHold>,
         now_us: i64,
     ) -> io::Result<SegReply> {
         self.decide_position(
@@ -397,7 +400,7 @@ impl OwnerJournals {
             view,
             hold,
             now_us,
-            |_| SegReply::AdvanceElapsed,
+            |_| SegReply::Owner(OwnerReply::Elapsed),
             |reply| reply,
         )
     }
@@ -410,12 +413,12 @@ impl OwnerJournals {
         caller: &Caller,
         stream: AdvanceStream,
         view: u64,
-        hold: &AdvanceHold,
+        hold: &OwnerHold,
         now_us: i64,
     ) -> io::Result<Held> {
-        let admitted = |hold: &AdvanceHold| {
+        let admitted = |hold: &OwnerHold| {
             if hold.bound_ms == 0 {
-                return Held::Answer(SegReply::AdvanceElapsed);
+                return Held::Answer(SegReply::Owner(OwnerReply::Elapsed));
             }
             match self.holds.admit(&stream, hold) {
                 Ok(wake) => Held::Wait(wake),
@@ -442,9 +445,9 @@ impl OwnerJournals {
         caller: &Caller,
         stream: AdvanceStream,
         view: u64,
-        hold: Option<&AdvanceHold>,
+        hold: Option<&OwnerHold>,
         now_us: i64,
-        pending: impl FnOnce(&AdvanceHold) -> T,
+        pending: impl FnOnce(&OwnerHold) -> T,
         answer: impl Fn(SegReply) -> T,
     ) -> io::Result<T> {
         if let Some(refusal) = self.authorize_read(caller, &stream) {
@@ -482,7 +485,7 @@ impl OwnerJournals {
                     answer(SegReply::Refused(SegRefusal::Malformed))
                 }
                 Some(hold) if !closed && !hold.passed_by(&tail) => pending(hold),
-                _ => answer(SegReply::AdvancePosition(tail)),
+                _ => answer(SegReply::Owner(OwnerReply::Tail(tail))),
             })
         })
     }
@@ -507,7 +510,9 @@ impl OwnerJournals {
                 Ok(()) => journal
                     .state
                     .replay_vector(&cursor)
-                    .map_or_else(replay_refusal, SegReply::AdvanceReplayVector),
+                    .map_or_else(replay_refusal, |value| {
+                        SegReply::Owner(OwnerReply::ReplayCursor(value))
+                    }),
                 Err(_) => SegReply::Refused(SegRefusal::Busy),
             })
         })
@@ -561,7 +566,9 @@ impl OwnerJournals {
                     .state
                     .replay_page(interval, after, through, point, limit)
             })();
-            let reply = page.map_or_else(replay_refusal, SegReply::AdvanceReplayPage);
+            let reply = page.map_or_else(replay_refusal, |value| {
+                SegReply::Owner(OwnerReply::ReplayPage(value))
+            });
             self.catch_up_on_busy(stream, view, journal.state.generation(), &reply);
             Ok(reply)
         })
@@ -589,7 +596,7 @@ impl OwnerJournals {
         }
         self.views
             .routing(scope, interval, held)
-            .map(SegReply::AdvanceRoutes)
+            .map(|value| SegReply::Owner(OwnerReply::Routes(value)))
             .unwrap_or(SegReply::Refused(SegRefusal::Busy))
     }
 
@@ -840,7 +847,7 @@ fn apply(
     now_us: i64,
     view: u64,
 ) -> io::Result<SegReply> {
-    let ack = |seq| SegReply::OwnerAdvanced { seq };
+    let ack = |seq| SegReply::Owner(OwnerReply::Applied { seq });
     let busy = SegReply::Refused(SegRefusal::Busy);
     Ok(match mutation {
         OwnerMutation::Backfill {
@@ -881,7 +888,7 @@ fn apply(
         }
         OwnerMutation::Origin => {
             journal.writable()?;
-            SegReply::AdvancePosition(journal.state.origin())
+            SegReply::Owner(OwnerReply::Tail(journal.state.origin()))
         }
         OwnerMutation::Boundary(marker) => {
             let sequence = marker.sequence;
@@ -931,7 +938,9 @@ fn apply(
 
 fn replay_refusal(error: OwnerReadError) -> SegReply {
     SegReply::Refused(match error {
-        OwnerReadError::CursorExpired { floor } => SegRefusal::CursorExpired { floor },
+        OwnerReadError::CursorExpired { floor } => {
+            SegRefusal::Owner(OwnerRefusal::CursorExpired { floor })
+        }
         OwnerReadError::Invalid => SegRefusal::Malformed,
         OwnerReadError::Busy | OwnerReadError::Unavailable => SegRefusal::Busy,
     })

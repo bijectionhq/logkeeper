@@ -1,5 +1,5 @@
-//! Held advance-position reads (`SegRequest::AdvancePosition` with an
-//! [`AdvanceHold`]). Each waits on one owner stream for its tail to pass the
+//! Held advance-position reads (`OwnerRequest::Tail` with an
+//! [`OwnerHold`]). Each waits on one owner stream for its tail to pass the
 //! held position.
 //!
 //! A waiter is admitted under its stream's journal lock, after the journal
@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use logkeeper_contract::{AdvanceStream, Scope};
-use logkeeper_proto::AdvanceHold;
+use logkeeper_proto::OwnerHold;
 use parking_lot::Mutex;
 
 /// Most advance-position reads one keeper holds at once. A read beyond it
@@ -71,12 +71,19 @@ pub(in crate::store) struct Holds {
 
 impl Holds {
     pub(in crate::store) fn new(limit: usize) -> Self {
-        Self { waiting: Arc::default(), limit }
+        Self {
+            waiting: Arc::default(),
+            limit,
+        }
     }
 
     /// Hold a read of `stream` past `hold`'s position. Call under the
     /// stream's journal lock, after its tail was seen not to pass `hold`.
-    pub(in crate::store) fn admit(&self, stream: &AdvanceStream, hold: &AdvanceHold) -> Result<AdvanceWake, Refused> {
+    pub(in crate::store) fn admit(
+        &self,
+        stream: &AdvanceStream,
+        hold: &OwnerHold,
+    ) -> Result<AdvanceWake, Refused> {
         let mut waiting = self.waiting.lock();
         if waiting.ended {
             return Err(Refused::Ended);
@@ -87,19 +94,43 @@ impl Holds {
         waiting.held += 1;
         let place = (hold.generation, hold.seq, waiting.admitted);
         waiting.admitted = waiting.admitted.wrapping_add(1);
-        let waiter = Arc::new(Waiter { woken: AtomicBool::new(false), waker: Mutex::new(None) });
-        waiting.streams.entry(stream.clone()).or_default().insert(place, Arc::clone(&waiter));
-        Ok(AdvanceWake { waiting: Arc::clone(&self.waiting), stream: stream.clone(), place, waiter })
+        let waiter = Arc::new(Waiter {
+            woken: AtomicBool::new(false),
+            waker: Mutex::new(None),
+        });
+        waiting
+            .streams
+            .entry(stream.clone())
+            .or_default()
+            .insert(place, Arc::clone(&waiter));
+        Ok(AdvanceWake {
+            waiting: Arc::clone(&self.waiting),
+            stream: stream.clone(),
+            place,
+            waiter,
+        })
     }
 
     /// `stream`'s journal of `generation` now ends at `seq`. Wake the
     /// waiters this tail passes, or every waiter once the range is `closed`
     /// (its tail is final).
-    pub(in crate::store) fn publish(&self, stream: &AdvanceStream, generation: u128, seq: u64, closed: bool) {
+    pub(in crate::store) fn publish(
+        &self,
+        stream: &AdvanceStream,
+        generation: u128,
+        seq: u64,
+        closed: bool,
+    ) {
         let wakers = {
             let mut waiting = self.waiting.lock();
-            let Some(places) = waiting.streams.get_mut(stream) else { return };
-            let passed = if closed { std::mem::take(places) } else { take_passed(places, generation, seq) };
+            let Some(places) = waiting.streams.get_mut(stream) else {
+                return;
+            };
+            let passed = if closed {
+                std::mem::take(places)
+            } else {
+                take_passed(places, generation, seq)
+            };
             if places.is_empty() {
                 waiting.streams.remove(stream);
             }
@@ -113,7 +144,9 @@ impl Holds {
     pub(in crate::store) fn release(&self, stream: &AdvanceStream) {
         let wakers = {
             let mut waiting = self.waiting.lock();
-            let Some(places) = waiting.streams.remove(stream) else { return };
+            let Some(places) = waiting.streams.remove(stream) else {
+                return;
+            };
             wakers(places)
         };
         wakers.into_iter().for_each(Waker::wake);
@@ -143,7 +176,10 @@ impl Holds {
         let wakers = {
             let mut waiting = self.waiting.lock();
             waiting.ended = true;
-            std::mem::take(&mut waiting.streams).into_values().flat_map(wakers).collect::<Vec<_>>()
+            std::mem::take(&mut waiting.streams)
+                .into_values()
+                .flat_map(wakers)
+                .collect::<Vec<_>>()
         };
         wakers.into_iter().for_each(Waker::wake);
     }
@@ -155,13 +191,22 @@ impl Holds {
 
     #[cfg(test)]
     pub(in crate::store) fn waiting(&self) -> usize {
-        self.waiting.lock().streams.values().map(BTreeMap::len).sum()
+        self.waiting
+            .lock()
+            .streams
+            .values()
+            .map(BTreeMap::len)
+            .sum()
     }
 }
 
 /// Split off the places that the tail (`generation`, `seq`) passes: every
 /// other generation, and its own generation below `seq`.
-fn take_passed(places: &mut BTreeMap<Place, Arc<Waiter>>, generation: u128, seq: u64) -> BTreeMap<Place, Arc<Waiter>> {
+fn take_passed(
+    places: &mut BTreeMap<Place, Arc<Waiter>>,
+    generation: u128,
+    seq: u64,
+) -> BTreeMap<Place, Arc<Waiter>> {
     let mut at_or_after = places.split_off(&(generation, seq, 0));
     let mut passed = std::mem::take(places);
     if let Some(next) = generation.checked_add(1) {
@@ -172,7 +217,10 @@ fn take_passed(places: &mut BTreeMap<Place, Arc<Waiter>>, generation: u128, seq:
 }
 
 fn wakers(places: BTreeMap<Place, Arc<Waiter>>) -> Vec<Waker> {
-    places.into_values().filter_map(|waiter| waiter.wake()).collect()
+    places
+        .into_values()
+        .filter_map(|waiter| waiter.wake())
+        .collect()
 }
 
 /// A held read's wake-up: ready once its stream's tail may have passed the
@@ -196,13 +244,20 @@ impl Future for AdvanceWake {
         }
         {
             let mut waker = self.waiter.waker.lock();
-            if !waker.as_ref().is_some_and(|waker| waker.will_wake(context.waker())) {
+            if !waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(context.waker()))
+            {
                 *waker = Some(context.waker().clone());
             }
         }
         // A wake between the first check and storing the waker found no
         // waker to take: this second check sees it.
-        if self.waiter.woken.load(Ordering::SeqCst) { Poll::Ready(()) } else { Poll::Pending }
+        if self.waiter.woken.load(Ordering::SeqCst) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 
@@ -247,19 +302,29 @@ mod tests {
 
     fn stream(pool: &str, birth: u64) -> AdvanceStream {
         AdvanceStream {
-            scope: Scope { cell: CellId::new("c1").unwrap(), pool: PoolId::new(pool).unwrap() },
-            birth, range: FeedKeyRange::default(),
+            scope: Scope {
+                cell: CellId::new("c1").unwrap(),
+                pool: PoolId::new(pool).unwrap(),
+            },
+            birth,
+            range: FeedKeyRange::default(),
         }
     }
 
-    fn hold(generation: u128, seq: u64) -> AdvanceHold {
-        AdvanceHold { generation, seq, bound_ms: 1_000 }
+    fn hold(generation: u128, seq: u64) -> OwnerHold {
+        OwnerHold {
+            generation,
+            seq,
+            bound_ms: 1_000,
+        }
     }
 
     /// Poll once with a counting waker; true when ready.
     fn ready(wake: &mut AdvanceWake, count: &Arc<Count>) -> bool {
         let waker = Waker::from(Arc::clone(count));
-        Pin::new(wake).poll(&mut Context::from_waker(&waker)).is_ready()
+        Pin::new(wake)
+            .poll(&mut Context::from_waker(&waker))
+            .is_ready()
     }
 
     #[test]
@@ -286,7 +351,10 @@ mod tests {
 
         holds.publish(&s, 7, 3, false);
         assert!(ready(&mut at_two, &count));
-        assert!(!ready(&mut at_five, &count), "a tail below the held position must not wake it");
+        assert!(
+            !ready(&mut at_five, &count),
+            "a tail below the held position must not wake it"
+        );
         assert_eq!(count.0.load(Ordering::SeqCst), 3);
         assert_eq!(holds.waiting(), 1);
         assert_eq!(holds.held(), 4, "woken reads stay held until dropped");
@@ -343,7 +411,10 @@ mod tests {
         holds.end();
         assert!(ready(&mut there, &count));
         assert_eq!(count.0.load(Ordering::SeqCst), 3);
-        assert!(matches!(holds.admit(&stream("p1", 1), &hold(7, 1)), Err(Refused::Ended)));
+        assert!(matches!(
+            holds.admit(&stream("p1", 1), &hold(7, 1)),
+            Err(Refused::Ended)
+        ));
         drop((here, there, failed));
         assert_eq!(holds.held(), 0);
     }

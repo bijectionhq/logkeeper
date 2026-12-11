@@ -1,6 +1,7 @@
 //! The keeper's serving loop end to end: TLS, the connection gate and
 //! the segment store, through `logkeeper_net`'s client.
 
+use logkeeper_proto::{OwnerReply, OwnerRequest};
 use std::{
     sync::{
         Arc,
@@ -48,16 +49,16 @@ impl Transport for LoseForwardReply {
         Box::pin(async move {
             let forward = matches!(
                 wire::decode_request(&body),
-                Some(SegRequest::OwnerAdvance {
+                Some(SegRequest::Owner(OwnerRequest::Apply {
                     mutation: OwnerMutation::Forward(_),
                     ..
-                })
+                }))
             );
             let answer = self.transport.call(keeper, body).await?;
             if keeper == self.owner && forward && self.first.swap(false, Ordering::SeqCst) {
                 assert!(matches!(
                     wire::decode_reply(&answer),
-                    Some(SegReply::OwnerAdvanced { seq: 1 })
+                    Some(SegReply::Owner(OwnerReply::Applied { seq: 1 }))
                 ));
                 self.acknowledged.notify_one();
                 self.release.notified().await;
@@ -292,14 +293,14 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
                         segments
                             .step(
                                 &peer,
-                                SegRequest::OwnerAdvance {
+                                SegRequest::Owner(OwnerRequest::Apply {
                                     stream: stream.clone(),
-                                    view: 1,
+                                    epoch: 1,
                                     mutation
-                                }
+                                })
                             )
                             .unwrap(),
-                        SegReply::OwnerAdvanced { seq: 0 }
+                        SegReply::Owner(OwnerReply::Applied { seq: 0 })
                     );
                 }
             }
@@ -505,27 +506,31 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
             .await,
         Ok(Some(checkpoint))
     );
-    let request = |cursor| SegRequest::ReadAdvances {
-        delivered: None,
-        view: 1,
-        stream: stream.clone(),
-        interval: stream.range.clone(),
-        cursor,
-        limit: 1,
+    let request = |cursor| {
+        SegRequest::Owner(OwnerRequest::Read {
+            delivered: None,
+            epoch: 1,
+            stream: stream.clone(),
+            interval: stream.range.clone(),
+            cursor,
+            limit: 1,
+        })
     };
-    let SegReply::OwnerPage(first) = reader.call(SOURCE, request(None)).await.unwrap() else {
+    let SegReply::Owner(OwnerReply::Page(first)) =
+        reader.call(SOURCE, request(None)).await.unwrap()
+    else {
         panic!("source owner must return the first seal");
     };
     assert_eq!(first.next.owner, SOURCE);
     assert_eq!(first.entries[0].advance.src_seq, 1);
-    let SegReply::OwnerPage(translated) =
+    let SegReply::Owner(OwnerReply::Page(translated)) =
         reader.call(SLOW, request(Some(first.next))).await.unwrap()
     else {
         panic!("replica must translate the issuing owner's cursor");
     };
     assert_eq!(translated.next.owner, SLOW);
     assert_eq!(translated.entries[0], first.entries[0]);
-    let SegReply::OwnerPage(second) = reader
+    let SegReply::Owner(OwnerReply::Page(second)) = reader
         .call(SLOW, request(Some(translated.next)))
         .await
         .unwrap()
@@ -538,15 +543,15 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
         reader
             .call(
                 SLOW,
-                SegRequest::AdvancePosition {
+                SegRequest::Owner(OwnerRequest::Tail {
                     stream: stream.clone(),
-                    view: 1,
+                    epoch: 1,
                     hold: None
-                }
+                })
             )
             .await
             .unwrap(),
-        SegReply::AdvancePosition(second.next.clone()),
+        SegReply::Owner(OwnerReply::Tail(second.next.clone())),
     );
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -567,11 +572,11 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     ));
     // A held tail read at a replica ends on the forwarded advance, well
     // before its bound.
-    let held = SegRequest::AdvancePosition {
+    let held = SegRequest::Owner(OwnerRequest::Tail {
         stream: stream.clone(),
-        view: 1,
-        hold: Some(logkeeper_proto::AdvanceHold::after(&second.next, 20_000)),
-    };
+        epoch: 1,
+        hold: Some(logkeeper_proto::OwnerHold::after(&second.next, 20_000)),
+    });
     let started = tokio::time::Instant::now();
     let (held, appended) = tokio::join!(
         reader.call(SLOW, held),
@@ -579,14 +584,14 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     );
     appended.unwrap();
     assert!(
-        matches!(held.unwrap(), SegReply::AdvancePosition(cursor) if cursor.seq == 3 && cursor.owner == SLOW)
+        matches!(held.unwrap(), SegReply::Owner(OwnerReply::Tail(cursor)) if cursor.seq == 3 && cursor.owner == SLOW)
     );
     assert!(started.elapsed() < WAIT);
     for owner in [SOURCE, SLOW, OTHER] {
         tokio::time::timeout(WAIT, async {
             loop {
-                let request = SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None };
-                if matches!(reader.call(owner, request).await.unwrap(), SegReply::AdvancePosition(cursor) if cursor.seq == 3) {
+                let request = SegRequest::Owner(OwnerRequest::Tail { stream: stream.clone(), epoch: 1, hold: None });
+                if matches!(reader.call(owner, request).await.unwrap(), SegReply::Owner(OwnerReply::Tail(cursor)) if cursor.seq == 3) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -989,9 +994,9 @@ impl Transport for ViewTestTransport {
             let request = wire::decode_request(&body)
                 .ok_or_else(|| TransportError::Protocol("test request".into()))?;
             if self.block_markers.load(Ordering::Acquire)
-                && matches!(&request, SegRequest::OwnerAdvance {
+                && matches!(&request, SegRequest::Owner(OwnerRequest::Apply {
                 stream, mutation: OwnerMutation::Boundary(marker), ..
-            } if stream != &marker.predecessor)
+            }) if stream != &marker.predecessor)
             {
                 return Err(TransportError::Unreachable);
             }
@@ -1000,11 +1005,11 @@ impl Transport for ViewTestTransport {
                 && !hold.released.load(Ordering::Acquire)
                 && matches!(
                     &request,
-                    SegRequest::OwnerAdvance {
-                        view: 2,
+                    SegRequest::Owner(OwnerRequest::Apply {
+                        epoch: 2,
                         mutation: OwnerMutation::Watermark { .. },
                         ..
-                    }
+                    })
                 )
             {
                 let _ = hold.attempts.send(self.caller.node);
@@ -1012,10 +1017,10 @@ impl Transport for ViewTestTransport {
             }
             if let Some(hold) = &self.hold_watermarks
                 && self.caller.node.0 == hold.owner.0
-                && let SegRequest::OwnerAdvance {
+                && let SegRequest::Owner(OwnerRequest::Apply {
                     mutation: OwnerMutation::Catchup { generation },
                     ..
-                } = &request
+                }) = &request
             {
                 let _ = hold.catchups.send((keeper, *generation));
             }
@@ -1100,19 +1105,19 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
                 match reader
                     .call(
                         owner,
-                        SegRequest::ReadAdvances {
+                        SegRequest::Owner(OwnerRequest::Read {
                             delivered: None,
                             stream: stream.clone(),
-                            view,
+                            epoch: view,
                             cursor: None,
                             interval: stream.range.clone(),
                             limit: 1,
-                        },
+                        }),
                     )
                     .await
                     .unwrap()
                 {
-                    SegReply::OwnerPage(page) => {
+                    SegReply::Owner(OwnerReply::Page(page)) => {
                         assert!(page.entries.is_empty());
                         return page.complete_through.unwrap();
                     }
@@ -1248,14 +1253,14 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
     .unwrap();
     cold.install_owner_view(scope.clone(), 2, &after);
     let keeper_caller = caller(owner.0, PoolId::new(PoolId::KEEPERS).unwrap());
-    let SegReply::AdvancePosition(origin) = cold
+    let SegReply::Owner(OwnerReply::Tail(origin)) = cold
         .step(
             &keeper_caller,
-            SegRequest::OwnerAdvance {
+            SegRequest::Owner(OwnerRequest::Apply {
                 stream: stream.clone(),
-                view: 2,
+                epoch: 2,
                 mutation: OwnerMutation::Origin,
-            },
+            }),
         )
         .unwrap()
     else {
@@ -1264,11 +1269,11 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
     assert_eq!(
         cold.step(
             &caller(90, scope.pool.clone()),
-            SegRequest::AdvancePosition {
+            SegRequest::Owner(OwnerRequest::Tail {
                 stream: stream.clone(),
-                view: 2,
+                epoch: 2,
                 hold: None,
-            }
+            })
         )
         .unwrap(),
         SegReply::Refused(SegRefusal::Busy)
@@ -1520,13 +1525,15 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         }
         chain
     };
-    let read = |view, stream: &AdvanceStream, cursor, limit| SegRequest::ReadAdvances {
-        delivered: None,
-        stream: stream.clone(),
-        view,
-        cursor,
-        interval: stream.range.clone(),
-        limit,
+    let read = |view, stream: &AdvanceStream, cursor, limit| {
+        SegRequest::Owner(OwnerRequest::Read {
+            delivered: None,
+            stream: stream.clone(),
+            epoch: view,
+            cursor,
+            interval: stream.range.clone(),
+            limit,
+        })
     };
     async fn page(
         reader: &TransportPort,
@@ -1537,8 +1544,8 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         tokio::time::timeout(WAIT, async {
             loop {
                 match reader.call(owner, request.clone()).await.unwrap() {
-                    SegReply::OwnerPage(page) if until(&page) => return page,
-                    SegReply::OwnerPage(_) | SegReply::Refused(SegRefusal::Busy) => {}
+                    SegReply::Owner(OwnerReply::Page(page)) if until(&page) => return page,
+                    SegReply::Owner(OwnerReply::Page(_)) | SegReply::Refused(SegRefusal::Busy) => {}
                     other => panic!("unexpected pool feed reply {other:?}"),
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

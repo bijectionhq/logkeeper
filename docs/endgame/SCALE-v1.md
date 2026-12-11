@@ -369,12 +369,12 @@ At the coordinated cutover, drain and stop the old keeper feed, recreate the der
 
 **Held tail read (RTDB pass C T29).**
 A pool reader waits for a range to advance with one held read at the owner, never by polling.
-`PoolFeed::await_advance(view, cursor, bound)` sends `SegRequest::AdvancePosition` to `cursor.owner`
-with an `AdvanceHold` carrying the cursor's generation and sequence and a bound of at most
+`PoolFeed::await_advance(view, cursor, bound)` sends `OwnerRequest::Tail` to `cursor.owner`
+with an `OwnerHold` carrying the cursor's generation and sequence and a bound of at most
 `MAX_ADVANCE_HOLD_MS` (20 s). The client serves a longer bound as successive holds.
-The owner answers `SegReply::AdvancePosition(tail)` once its tail passes the cursor, either with a later
+The owner answers `OwnerReply::Tail(tail)` once its tail passes the cursor, either with a later
 sequence in the same generation or with another generation. It answers at once when the range is closed, because the
-final tail and its successors are then readable. Otherwise it answers `SegReply::AdvanceElapsed`
+final tail and its successors are then readable. Otherwise it answers `OwnerReply::Elapsed`
 when the bound runs out. The client returns `HeldAdvance::Advanced { tail }` or
 `HeldAdvance::Elapsed`. There is one position read, and the hold is optional.
 Authorization, the view check and the refusals are the unheld read's. A bound over the maximum, or a cursor

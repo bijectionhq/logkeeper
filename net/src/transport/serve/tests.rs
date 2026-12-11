@@ -1,3 +1,4 @@
+use logkeeper_proto::{OwnerReply, OwnerRequest};
 use std::sync::{Mutex, mpsc};
 
 use logkeeper_contract::{NodeId, PoolId, Scope};
@@ -368,7 +369,7 @@ mod held {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use logkeeper_contract::{AdvanceStream, FeedKeyRange, KeeperId, OwnerCursor};
-    use logkeeper_proto::AdvanceHold;
+    use logkeeper_proto::OwnerHold;
     use tokio::sync::watch;
 
     use super::*;
@@ -416,20 +417,21 @@ mod held {
         }
 
         fn passed(tail: u64, request: &SegRequest) -> Option<SegReply> {
-            let SegRequest::AdvancePosition {
+            let SegRequest::Owner(OwnerRequest::Tail {
                 hold: Some(hold), ..
-            } = request
+            }) = request
             else {
                 panic!("expected a held position read");
             };
             hold.passed_by(&at(tail))
-                .then(|| SegReply::AdvancePosition(at(tail)))
+                .then(|| SegReply::Owner(OwnerReply::Tail(at(tail))))
         }
     }
 
     impl SegmentService for Holding {
         fn step(&self, _: &Caller, request: SegRequest) -> io::Result<SegReply> {
-            Ok(Self::passed(*self.tail.borrow(), &request).unwrap_or(SegReply::AdvanceElapsed))
+            Ok(Self::passed(*self.tail.borrow(), &request)
+                .unwrap_or(SegReply::Owner(OwnerReply::Elapsed)))
         }
 
         fn hold(&self, _: &Caller, request: SegRequest) -> io::Result<Hold> {
@@ -451,11 +453,11 @@ mod held {
         after: u64,
         bound_ms: u32,
     ) -> h2::client::ResponseFuture {
-        let request = SegRequest::AdvancePosition {
+        let request = SegRequest::Owner(OwnerRequest::Tail {
             stream: at(after).stream,
-            view: 1,
-            hold: Some(AdvanceHold::after(&at(after), bound_ms)),
-        };
+            epoch: 1,
+            hold: Some(OwnerHold::after(&at(after), bound_ms)),
+        });
         let body = Bytes::from(wire::encode_request(&request));
         let (response, mut send) = begin(sender, body.len() as u32).await;
         send_body(&mut send, body).await.unwrap();
@@ -489,12 +491,15 @@ mod held {
         );
 
         service.tail.send_replace(1);
-        assert_eq!(receive(held).await, SegReply::AdvancePosition(at(1)));
+        assert_eq!(
+            receive(held).await,
+            SegReply::Owner(OwnerReply::Tail(at(1)))
+        );
         assert_eq!(service.waiting(), 0);
         // A cursor the tail already passed is answered at once.
         assert_eq!(
             receive(send_held(&sender, 0, 10_000).await).await,
-            SegReply::AdvancePosition(at(1))
+            SegReply::Owner(OwnerReply::Tail(at(1)))
         );
         assert_eq!(service.waiting(), 0);
     }
@@ -511,7 +516,7 @@ mod held {
         let started = Instant::now();
         assert_eq!(
             receive(send_held(&sender, 0, 50).await).await,
-            SegReply::AdvanceElapsed
+            SegReply::Owner(OwnerReply::Elapsed)
         );
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert_eq!(service.waiting(), 0, "the elapsed read dropped its wake-up");
@@ -542,7 +547,10 @@ mod held {
         let second = send_held(&sender, 0, 10_000).await;
         settle(&service, 1).await;
         service.tail.send_replace(1);
-        assert_eq!(receive(second).await, SegReply::AdvancePosition(at(1)));
+        assert_eq!(
+            receive(second).await,
+            SegReply::Owner(OwnerReply::Tail(at(1)))
+        );
     }
 
     /// SPEC §7.4: at its peer's certificate end a held read is answered at

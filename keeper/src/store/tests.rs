@@ -1,4 +1,5 @@
 use logkeeper_contract::Zone;
+use logkeeper_proto::{OwnerReply, OwnerRequest};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
@@ -1063,27 +1064,27 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     let mut peer = caller();
     peer.scope.pool = PoolId::new(PoolId::KEEPERS).unwrap();
     let receive = |store: &SegmentStore, peer: &Caller, mutation| {
-        let request = SegRequest::OwnerAdvance {
+        let request = SegRequest::Owner(OwnerRequest::Apply {
             stream: stream.clone(),
-            view: 1,
+            epoch: 1,
             mutation,
-        };
+        });
         let request = wire::decode_request(&wire::encode_request(&request)).unwrap();
         store.step(peer, request).unwrap()
     };
     let send = |store: &SegmentStore, mutation| receive(store, &peer, mutation);
     let refused = SegReply::Refused(SegRefusal::NotInScope);
     let busy = SegReply::Refused(SegRefusal::Busy);
-    let ack = |seq| SegReply::OwnerAdvanced { seq };
+    let ack = |seq| SegReply::Owner(OwnerReply::Applied { seq });
     let read = |store: &SegmentStore, reader: &Caller, cursor| {
-        let request = SegRequest::ReadAdvances {
+        let request = SegRequest::Owner(OwnerRequest::Read {
             delivered: None,
-            view: 1,
+            epoch: 1,
             stream: stream.clone(),
             interval: stream.range.clone(),
             cursor,
             limit: 1,
-        };
+        });
         let request = wire::decode_request(&wire::encode_request(&request)).unwrap();
         let reply = store.step(reader, request).unwrap();
         wire::decode_reply(&wire::encode_reply(&reply)).unwrap()
@@ -1092,11 +1093,11 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
         store
             .step(
                 &caller(),
-                SegRequest::AdvancePosition {
+                SegRequest::Owner(OwnerRequest::Tail {
                     stream: stream.clone(),
-                    view: 1,
+                    epoch: 1,
                     hold: None,
-                },
+                }),
             )
             .unwrap()
     };
@@ -1195,17 +1196,21 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
         ),
         ack(0)
     );
-    let SegReply::OwnerPage(first) = read(&owner, &caller(), None) else {
+    let SegReply::Owner(OwnerReply::Page(first)) = read(&owner, &caller(), None) else {
         panic!("ready owner must expose the forwarded prefix");
     };
     assert_eq!(first.entries[0].advance, entries[0]);
     assert_eq!(first.next.owner, KeeperId(2));
     assert_eq!(first.complete_through, Some(watermark.at_us - 1));
-    let SegReply::OwnerPage(second) = read(&owner, &caller(), Some(first.next)) else {
+    let SegReply::Owner(OwnerReply::Page(second)) = read(&owner, &caller(), Some(first.next))
+    else {
         panic!("owner cursor must resume the same generation");
     };
     assert_eq!(second.entries[0].advance, entries[1]);
-    assert_eq!(tail(&owner), SegReply::AdvancePosition(second.next.clone()));
+    assert_eq!(
+        tail(&owner),
+        SegReply::Owner(OwnerReply::Tail(second.next.clone()))
+    );
     let position = OwnerCursor {
         stream: stream.clone(),
         generation: 4,
@@ -1245,7 +1250,7 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     drop(owner);
     let owner = open_owner();
     assert_eq!(send(&owner, delta), ack(2));
-    assert_eq!(tail(&owner), SegReply::AdvancePosition(second.next));
+    assert_eq!(tail(&owner), SegReply::Owner(OwnerReply::Tail(second.next)));
     owner_clock.store(WALL_US + 59_999_999, Ordering::SeqCst);
     owner.maintain_owner_advances().unwrap();
     assert_eq!(
@@ -1331,7 +1336,7 @@ fn owner_io_completes_while_the_segment_wal_lock_is_held() {
         node: NodeId(2),
         ..peer.clone()
     };
-    let ack = |seq| SegReply::OwnerAdvanced { seq };
+    let ack = |seq| SegReply::Owner(OwnerReply::Applied { seq });
     let mutations = [
         (
             peer.clone(),
@@ -1387,30 +1392,30 @@ fn owner_io_completes_while_the_segment_wal_lock_is_held() {
         let (done, finished) = mpsc::channel();
         scope.spawn(move || {
             for (from, mutation, expected) in mutations {
-                let request = SegRequest::OwnerAdvance {
+                let request = SegRequest::Owner(OwnerRequest::Apply {
                     stream: stream.clone(),
-                    view: 1,
+                    epoch: 1,
                     mutation,
-                };
+                });
                 assert_eq!(owner.step(&from, request).unwrap(), expected);
             }
-            let read = SegRequest::ReadAdvances {
+            let read = SegRequest::Owner(OwnerRequest::Read {
                 delivered: None,
-                view: 1,
+                epoch: 1,
                 stream: stream.clone(),
                 interval: stream.range.clone(),
                 cursor: None,
                 limit: 2,
-            };
+            });
             let page = owner.step(&caller(), read).unwrap();
             let tail = owner
                 .step(
                     &caller(),
-                    SegRequest::AdvancePosition {
+                    SegRequest::Owner(OwnerRequest::Tail {
                         stream: stream.clone(),
-                        view: 1,
+                        epoch: 1,
                         hold: None,
-                    },
+                    }),
                 )
                 .unwrap();
             done.send((page, tail)).unwrap();
@@ -1419,7 +1424,7 @@ fn owner_io_completes_while_the_segment_wal_lock_is_held() {
             .recv_timeout(WAIT)
             .expect("owner I/O did not complete: it panicked or waited for the segment WAL lock");
         drop(held);
-        let SegReply::OwnerPage(page) = page else {
+        let SegReply::Owner(OwnerReply::Page(page)) = page else {
             panic!("a ready owner serves its page while the segment WAL lock is held");
         };
         assert_eq!(
@@ -1429,7 +1434,7 @@ fn owner_io_completes_while_the_segment_wal_lock_is_held() {
                 .collect::<Vec<_>>(),
             entries
         );
-        assert_eq!(tail, SegReply::AdvancePosition(page.next));
+        assert_eq!(tail, SegReply::Owner(OwnerReply::Tail(page.next)));
     });
 }
 
@@ -2904,11 +2909,11 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
         store
             .step(
                 &caller,
-                SegRequest::OwnerAdvance {
+                SegRequest::Owner(OwnerRequest::Apply {
                     stream: stream.clone(),
-                    view: 2,
+                    epoch: 2,
                     mutation,
-                },
+                }),
             )
             .unwrap()
     };
@@ -2922,14 +2927,14 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
         store
             .step(
                 &caller(),
-                SegRequest::ReadAdvances {
+                SegRequest::Owner(OwnerRequest::Read {
                     delivered: None,
                     stream: stream.clone(),
                     interval: stream.range.clone(),
                     cursor: Some(old.clone()),
-                    view,
+                    epoch: view,
                     limit: 1,
-                },
+                }),
             )
             .unwrap()
     };
@@ -2946,7 +2951,7 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
                     through: 0
                 }
             ),
-            SegReply::OwnerAdvanced { seq: 0 }
+            SegReply::Owner(OwnerReply::Applied { seq: 0 })
         );
         assert_eq!(
             send(
@@ -2957,7 +2962,7 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
                     at_us
                 }
             ),
-            SegReply::OwnerAdvanced { seq: 0 }
+            SegReply::Owner(OwnerReply::Applied { seq: 0 })
         );
     }
     assert_eq!(
@@ -2975,8 +2980,11 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
         retired_before: None,
     };
     assert_eq!(send(added, handoff.clone()), busy);
-    assert_eq!(send(source, handoff), SegReply::OwnerAdvanced { seq: 1 });
-    let SegReply::OwnerPage(ready) = read(2) else {
+    assert_eq!(
+        send(source, handoff),
+        SegReply::Owner(OwnerReply::Applied { seq: 1 })
+    );
+    let SegReply::Owner(OwnerReply::Page(ready)) = read(2) else {
         panic!("backfilled owner")
     };
     assert!(ready.entries.is_empty());
@@ -3134,14 +3142,14 @@ fn a_departed_predecessor_owner_accepts_catchup_within_grace() {
             ..scope.clone()
         },
     };
-    let catchup = SegRequest::OwnerAdvance {
+    let catchup = SegRequest::Owner(OwnerRequest::Apply {
         stream: stream.clone(),
-        view: 2,
+        epoch: 2,
         mutation: OwnerMutation::Catchup { generation: 99 },
-    };
+    });
     assert_eq!(
         store.step(&owner_caller, catchup.clone()).unwrap(),
-        SegReply::OwnerAdvanced { seq: 0 }
+        SegReply::Owner(OwnerReply::Applied { seq: 0 })
     );
     assert_eq!(
         store.take_owner_catchups(4),

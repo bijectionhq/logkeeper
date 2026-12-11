@@ -7,6 +7,7 @@
 //! - [`CountingRegisters`]: head-register and hint GETs and conditional puts;
 //! - [`CountingSegmentKeys`]: key-home creates, gets, deletes, listings.
 
+use logkeeper_proto::OwnerRequest;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -59,12 +60,12 @@ pub fn request_kind(request: &SegRequest) -> &'static str {
         SegRequest::Trim { .. } => "trim",
         SegRequest::Drop { .. } => "drop",
         SegRequest::Witness { .. } => "witness",
-        SegRequest::ReadAdvances { .. } => "advances",
-        SegRequest::AdvanceRoutes { .. } => "advance_routes",
-        SegRequest::AdvanceReplayVector { .. } => "advance_replay_vector",
-        SegRequest::ReplayAdvances { .. } => "replay_advances",
-        SegRequest::AdvancePosition { .. } => "advance_position",
-        SegRequest::OwnerAdvance { .. } => "owner_advance",
+        SegRequest::Owner(OwnerRequest::Read { .. }) => "advances",
+        SegRequest::Owner(OwnerRequest::Routes { .. }) => "advance_routes",
+        SegRequest::Owner(OwnerRequest::ReplayCursor { .. }) => "advance_replay_vector",
+        SegRequest::Owner(OwnerRequest::Replay { .. }) => "replay_advances",
+        SegRequest::Owner(OwnerRequest::Tail { .. }) => "advance_position",
+        SegRequest::Owner(OwnerRequest::Apply { .. }) => "owner_advance",
     }
 }
 

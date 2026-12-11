@@ -1,3 +1,4 @@
+use crate::{OwnerRefusal, OwnerReply, OwnerRequest};
 use logkeeper_contract::Zone;
 use std::sync::Arc;
 
@@ -81,20 +82,20 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         incarnation: 42,
     };
     let requests = vec![
-        SegRequest::ReadAdvances {
+        SegRequest::Owner(OwnerRequest::Read {
             stream: stream.clone(),
-            view: 1,
+            epoch: 1,
             cursor: Some(cursor.clone()),
             delivered: Some([(source, 2)].into()),
             interval: range,
             limit: 1,
-        },
-        SegRequest::AdvanceReplayVector {
+        }),
+        SegRequest::Owner(OwnerRequest::ReplayCursor {
             cursor: cursor.clone(),
-        },
-        SegRequest::ReplayAdvances {
+        }),
+        SegRequest::Owner(OwnerRequest::Replay {
             stream: stream.clone(),
-            view: 1,
+            epoch: 1,
             interval: stream.range.clone(),
             after: Default::default(),
             through: [(source, 4)].into(),
@@ -103,26 +104,26 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
                 sequence: 3,
             }),
             limit: 1,
-        },
-        SegRequest::AdvanceRoutes {
+        }),
+        SegRequest::Owner(OwnerRequest::Routes {
             scope: stream.scope.clone(),
             interval: stream.range.clone(),
             held: vec![stream.clone()],
-        },
-        SegRequest::AdvancePosition {
+        }),
+        SegRequest::Owner(OwnerRequest::Tail {
             stream: stream.clone(),
-            view: 1,
+            epoch: 1,
             hold: None,
-        },
-        SegRequest::AdvancePosition {
+        }),
+        SegRequest::Owner(OwnerRequest::Tail {
             stream,
-            view: 1,
-            hold: Some(crate::AdvanceHold {
+            epoch: 1,
+            hold: Some(crate::OwnerHold {
                 generation: u128::MAX - 3,
                 seq: 2,
                 bound_ms: logkeeper_contract::MAX_ADVANCE_HOLD_MS,
             }),
-        },
+        }),
         SegRequest::Genesis { genesis: g.clone() },
         SegRequest::Append {
             segment: id,
@@ -203,7 +204,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     };
     let genesis = Arc::new(g.clone());
     let replies = vec![
-        SegReply::OwnerPage(OwnerPage {
+        SegReply::Owner(OwnerReply::Page(OwnerPage {
             entries: (1..=2)
                 .map(|seq| OwnerAdvance {
                     seq,
@@ -232,37 +233,41 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
                 seq: 0,
                 ..cursor.clone()
             }],
-        }),
-        SegReply::AdvancePosition(cursor.clone()),
-        SegReply::AdvanceElapsed,
-        SegReply::AdvanceReplayVector([(source, 2)].into()),
-        SegReply::AdvanceReplayPage(logkeeper_contract::AdvanceReplayPage {
-            changes: vec![logkeeper_contract::AdvanceReplayChange {
-                point: logkeeper_contract::AdvanceReplayPoint {
-                    source,
-                    sequence: 2,
-                },
-                db: g.db.db,
-                feed_key: g.feed_key.clone(),
-                segment: id,
-                committed: Lsn(2),
-            }],
-            more: true,
-        }),
-        SegReply::AdvanceRoutes(logkeeper_contract::AdvanceRouting {
+        })),
+        SegReply::Owner(OwnerReply::Tail(cursor.clone())),
+        SegReply::Owner(OwnerReply::Elapsed),
+        SegReply::Owner(OwnerReply::ReplayCursor([(source, 2)].into())),
+        SegReply::Owner(OwnerReply::ReplayPage(
+            logkeeper_contract::AdvanceReplayPage {
+                changes: vec![logkeeper_contract::AdvanceReplayChange {
+                    point: logkeeper_contract::AdvanceReplayPoint {
+                        source,
+                        sequence: 2,
+                    },
+                    db: g.db.db,
+                    feed_key: g.feed_key.clone(),
+                    segment: id,
+                    committed: Lsn(2),
+                }],
+                more: true,
+            },
+        )),
+        SegReply::Owner(OwnerReply::Routes(logkeeper_contract::AdvanceRouting {
             view: 2,
             routes: vec![logkeeper_contract::OwnerRoute {
                 stream: cursor.stream.clone(),
                 owners: vec![KeeperId(2)],
                 active: false,
             }],
-        }),
-        SegReply::AdvanceLoad(logkeeper_contract::RangeTraffic {
+        })),
+        SegReply::Owner(OwnerReply::Load(logkeeper_contract::RangeTraffic {
             hot_key: Some(FeedKey::new(b"split".to_vec()).unwrap()),
             cool: false,
             reconsider_at_us: Some(14),
-        }),
-        SegReply::Refused(SegRefusal::CursorExpired { floor: cursor }),
+        })),
+        SegReply::Refused(SegRefusal::Owner(OwnerRefusal::CursorExpired {
+            floor: cursor,
+        })),
         SegReply::Created,
         SegReply::Accepted {
             accepted: Lsn(2),
@@ -446,18 +451,18 @@ fn authenticated_owner_mutations_and_ack_preserve_positions() {
         OwnerMutation::Load,
         OwnerMutation::Catchup { generation: 3 },
     ] {
-        let request = SegRequest::OwnerAdvance {
+        let request = SegRequest::Owner(OwnerRequest::Apply {
             stream: stream.clone(),
-            view: 1,
+            epoch: 1,
             mutation,
-        };
+        });
         let bytes = encode_request(&request);
         assert_eq!(decode_request(&bytes), Some(request));
         for end in 0..bytes.len() {
             assert_eq!(decode_request(&bytes[..end]), None);
         }
     }
-    let reply = SegReply::OwnerAdvanced { seq: 10 };
+    let reply = SegReply::Owner(OwnerReply::Applied { seq: 10 });
     let (bytes, len) = encode_reply_reserved(&reply, Some).unwrap();
     assert_eq!(bytes.len(), len);
     assert_eq!(decode_reply(&bytes), Some(reply));
@@ -520,7 +525,7 @@ fn a_held_advance_position_round_trips_and_refuses_torn_or_unknown_holds() {
 
     use logkeeper_contract::MAX_ADVANCE_HOLD_MS;
 
-    use crate::AdvanceHold;
+    use crate::OwnerHold;
 
     let stream = AdvanceStream {
         scope: Scope {
@@ -536,25 +541,25 @@ fn a_held_advance_position_round_trips_and_refuses_torn_or_unknown_holds() {
         generation: 7,
         seq: 9,
     };
-    let hold = AdvanceHold::after(&cursor, 1_500);
+    let hold = OwnerHold::after(&cursor, 1_500);
     assert_eq!(
         hold,
-        AdvanceHold {
+        OwnerHold {
             generation: 7,
             seq: 9,
             bound_ms: 1_500
         }
     );
-    let held = SegRequest::AdvancePosition {
+    let held = SegRequest::Owner(OwnerRequest::Tail {
         stream: stream.clone(),
-        view: 3,
+        epoch: 3,
         hold: Some(hold),
-    };
-    let unheld = SegRequest::AdvancePosition {
+    });
+    let unheld = SegRequest::Owner(OwnerRequest::Tail {
         stream,
-        view: 3,
+        epoch: 3,
         hold: None,
-    };
+    });
     assert_eq!(held.hold_bound(), Some(Duration::from_millis(1_500)));
     assert_eq!(unheld.hold_bound(), None);
 
@@ -612,22 +617,25 @@ fn a_held_advance_position_round_trips_and_refuses_torn_or_unknown_holds() {
     }));
     assert!(hold.bounded());
     assert!(
-        AdvanceHold {
+        OwnerHold {
             bound_ms: MAX_ADVANCE_HOLD_MS,
             ..hold
         }
         .bounded()
     );
     assert!(
-        !AdvanceHold {
+        !OwnerHold {
             bound_ms: MAX_ADVANCE_HOLD_MS + 1,
             ..hold
         }
         .bounded()
     );
 
-    let elapsed = encode_reply(&SegReply::AdvanceElapsed);
+    let elapsed = encode_reply(&SegReply::Owner(OwnerReply::Elapsed));
     assert_eq!(elapsed, vec![VERSION, 0x92]);
-    assert_eq!(decode_reply(&elapsed), Some(SegReply::AdvanceElapsed));
+    assert_eq!(
+        decode_reply(&elapsed),
+        Some(SegReply::Owner(OwnerReply::Elapsed))
+    );
     assert_eq!(decode_reply(&[VERSION, 0x92, 0]), None);
 }

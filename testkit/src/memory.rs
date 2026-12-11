@@ -4,18 +4,19 @@
 //! a paused clock.
 
 use logkeeper_contract::Zone;
+use logkeeper_proto::{OwnerRefusal, OwnerReply, OwnerRequest};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use logkeeper_contract::Caller;
-use logkeeper_keeper::{ KeeperIdentity, Segments, WitnessSigner};
 use logkeeper::{KeeperPort, PortError};
-use logkeeper_proto::{AdvanceHold, Event, SegRefusal, SegReply, SegRequest, SegState};
 use logkeeper_contract::BoxFuture;
+use logkeeper_contract::Caller;
 use logkeeper_contract::{
-    AdvanceStream, BatchSeal, CellId, DbId, HeldAdvance, IdentitySigner, KeeperId, KeyDigest, Lsn, Member, NodeId, OwnerCursor,
-    OwnerReadError, PoolId, SegmentId, Signer, chain_step,
+    AdvanceStream, BatchSeal, CellId, DbId, HeldAdvance, IdentitySigner, KeeperId, KeyDigest, Lsn,
+    Member, NodeId, OwnerCursor, OwnerReadError, PoolId, SegmentId, Signer, chain_step,
 };
+use logkeeper_keeper::{KeeperIdentity, Segments, WitnessSigner};
+use logkeeper_proto::{Event, OwnerHold, SegRefusal, SegReply, SegRequest, SegState};
 use parking_lot::Mutex;
 
 use crate::{TestIdentities, advance_feeds::AdvanceFeeds};
@@ -28,7 +29,12 @@ struct Keeper {
 }
 
 impl Keeper {
-    fn new(identity: KeeperIdentity, quiet_ms: u64, expiry_ms: Option<u64>, last: Option<i64>) -> Result<Self, String> {
+    fn new(
+        identity: KeeperIdentity,
+        quiet_ms: u64,
+        expiry_ms: Option<u64>,
+        last: Option<i64>,
+    ) -> Result<Self, String> {
         let mut segments = Segments::new(identity.clone(), quiet_ms, usize::MAX);
         if let Some(expiry_ms) = expiry_ms {
             segments = segments.with_expiry(expiry_ms)?;
@@ -41,7 +47,12 @@ impl Keeper {
     }
 
     fn step(
-        &mut self, caller: &Caller, now_ms: u64, wall_us: i64, request: SegRequest, feeds: &Mutex<AdvanceFeeds>,
+        &mut self,
+        caller: &Caller,
+        now_ms: u64,
+        wall_us: i64,
+        request: SegRequest,
+        feeds: &Mutex<AdvanceFeeds>,
     ) -> SegReply {
         if let SegRequest::Witness { cell, nonce } = request {
             return self.witness.witness(caller, &cell, &nonce, now_ms, wall_us);
@@ -49,13 +60,14 @@ impl Keeper {
         let (reply, events) = self.segments.step(caller, now_ms, wall_us, request);
         for event in &events {
             if let Some((segment, genesis, seal)) = self.segments.event_advance(event) {
-                feeds.lock().record(self.segments.keeper(), segment, genesis, seal, wall_us);
+                feeds
+                    .lock()
+                    .record(self.segments.keeper(), segment, genesis, seal, wall_us);
             }
         }
         self.wal.extend(events);
         reply
     }
-
 }
 
 #[derive(Default)]
@@ -94,10 +106,14 @@ impl Inner {
     fn keeper(&self, keeper: KeeperId, last: Option<i64>) -> Result<Keeper, String> {
         Keeper::new(
             KeeperIdentity::signed(
-                zone_of(&self.members, keeper), self.cell.clone(),
-                identity(&self.identities, keeper), self.identities.clone(),
+                zone_of(&self.members, keeper),
+                self.cell.clone(),
+                identity(&self.identities, keeper),
+                self.identities.clone(),
             ),
-            self.quiet_ms, self.expiry_ms, last,
+            self.quiet_ms,
+            self.expiry_ms,
+            last,
         )
     }
 
@@ -142,10 +158,20 @@ impl MemoryKeepers {
             .map(|m| {
                 (
                     m.keeper,
-                    Mutex::new(Keeper::new(
-                        KeeperIdentity::signed(m.zone.clone(), None, identity(&identities, m.keeper), identities.clone()),
-                        quiet_ms, None, None,
-                    ).expect("default expiry")),
+                    Mutex::new(
+                        Keeper::new(
+                            KeeperIdentity::signed(
+                                m.zone.clone(),
+                                None,
+                                identity(&identities, m.keeper),
+                                identities.clone(),
+                            ),
+                            quiet_ms,
+                            None,
+                            None,
+                        )
+                        .expect("default expiry"),
+                    ),
                 )
             })
             .collect();
@@ -226,9 +252,15 @@ impl MemoryKeepers {
         if let Some(cell) = self.0.keepers.get(&keeper) {
             let mut k = cell.lock();
             // The last signed witness time is persisted (the store's `witness` file).
-            let mut fresh = self.0.keeper(keeper, k.witness.last()).expect("checked by with_expiry");
+            let mut fresh = self
+                .0
+                .keeper(keeper, k.witness.last())
+                .expect("checked by with_expiry");
             for event in &k.wal {
-                fresh.segments.replay(event.clone(), now).expect("valid replay event");
+                fresh
+                    .segments
+                    .replay(event.clone(), now)
+                    .expect("valid replay event");
             }
             fresh.wal = std::mem::take(&mut k.wal);
             *k = fresh;
@@ -241,7 +273,10 @@ impl MemoryKeepers {
         self.0.faults.lock().down.remove(&keeper);
         if let Some(cell) = self.0.keepers.get(&keeper) {
             let mut k = cell.lock();
-            *k = self.0.keeper(keeper, k.witness.last()).expect("checked by with_expiry");
+            *k = self
+                .0
+                .keeper(keeper, k.witness.last())
+                .expect("checked by with_expiry");
         }
     }
 
@@ -356,19 +391,35 @@ impl MemoryKeepers {
         }
         let cell = self.0.keepers.get(&keeper).ok_or(PortError::Unreachable)?;
         let request = match request {
-            SegRequest::ReadAdvances { stream, cursor, interval, limit, .. } => {
+            SegRequest::Owner(OwnerRequest::Read {
+                stream,
+                cursor,
+                interval,
+                limit,
+                ..
+            }) => {
                 if !self.admits_advance(caller, &stream) {
                     return Ok(SegReply::Refused(SegRefusal::NotInScope));
                 }
-                let page = self.0.advances.lock().page(&stream, keeper, cursor.as_ref(), &interval, limit as usize);
-                return Ok(page.map_or_else(feed_refusal, SegReply::OwnerPage));
+                let page = self.0.advances.lock().page(
+                    &stream,
+                    keeper,
+                    cursor.as_ref(),
+                    &interval,
+                    limit as usize,
+                );
+                return Ok(page.map_or_else(feed_refusal, |value| {
+                    SegReply::Owner(OwnerReply::Page(value))
+                }));
             }
-            SegRequest::AdvancePosition { stream, .. } => {
+            SegRequest::Owner(OwnerRequest::Tail { stream, .. }) => {
                 if !self.admits_advance(caller, &stream) {
                     return Ok(SegReply::Refused(SegRefusal::NotInScope));
                 }
                 let position = self.0.advances.lock().position(&stream, keeper);
-                return Ok(position.map_or_else(feed_refusal, SegReply::AdvancePosition));
+                return Ok(position.map_or_else(feed_refusal, |value| {
+                    SegReply::Owner(OwnerReply::Tail(value))
+                }));
             }
             request => request,
         };
@@ -379,9 +430,9 @@ impl MemoryKeepers {
             + i64::try_from(self.0.started_at.elapsed().as_micros()).unwrap_or(i64::MAX / 2)
             + skew;
         let forger = match &request {
-            SegRequest::Append { segment, records, .. } if records.len() >= 2 => {
-                self.0.faults.lock().forge.remove(&(*segment, keeper))
-            }
+            SegRequest::Append {
+                segment, records, ..
+            } if records.len() >= 2 => self.0.faults.lock().forge.remove(&(*segment, keeper)),
             _ => None,
         };
         if let Some(signer) = forger {
@@ -397,7 +448,11 @@ impl MemoryKeepers {
     /// bound. Woken by each recorded observation; dropping the call drops
     /// the wait.
     async fn hold_position(
-        &self, caller: &Caller, keeper: KeeperId, stream: &AdvanceStream, hold: AdvanceHold,
+        &self,
+        caller: &Caller,
+        keeper: KeeperId,
+        stream: &AdvanceStream,
+        hold: OwnerHold,
     ) -> Result<SegReply, PortError> {
         {
             let faults = self.0.faults.lock();
@@ -414,26 +469,41 @@ impl MemoryKeepers {
         if !hold.bounded() {
             return Ok(SegReply::Refused(SegRefusal::Malformed));
         }
-        let cursor = OwnerCursor { stream: stream.clone(), owner: keeper, generation: hold.generation, seq: hold.seq };
+        let cursor = OwnerCursor {
+            stream: stream.clone(),
+            owner: keeper,
+            generation: hold.generation,
+            seq: hold.seq,
+        };
         let changed = self.0.advances.lock().changed();
         let bound = std::time::Duration::from_millis(u64::from(hold.bound_ms));
-        let held = crate::advance_feeds::hold(changed, &cursor, bound, || self.0.advances.lock().position(stream, keeper)).await;
+        let held = crate::advance_feeds::hold(changed, &cursor, bound, || {
+            self.0.advances.lock().position(stream, keeper)
+        })
+        .await;
         Ok(match held {
-            Ok(HeldAdvance::Advanced { tail }) => SegReply::AdvancePosition(tail),
-            Ok(HeldAdvance::Elapsed) => SegReply::AdvanceElapsed,
+            Ok(HeldAdvance::Advanced { tail }) => SegReply::Owner(OwnerReply::Tail(tail)),
+            Ok(HeldAdvance::Elapsed) => SegReply::Owner(OwnerReply::Elapsed),
             Err(error) => feed_refusal(error),
         })
     }
 
     fn admits_advance(&self, caller: &Caller, stream: &AdvanceStream) -> bool {
-        caller.scope == stream.scope && !stream.scope.pool.is_reserved()
-            && self.0.cell.as_ref().is_none_or(|cell| *cell == stream.scope.cell)
+        caller.scope == stream.scope
+            && !stream.scope.pool.is_reserved()
+            && self
+                .0
+                .cell
+                .as_ref()
+                .is_none_or(|cell| *cell == stream.scope.cell)
     }
 }
 
 fn feed_refusal(error: OwnerReadError) -> SegReply {
     SegReply::Refused(match error {
-        OwnerReadError::CursorExpired { floor } => SegRefusal::CursorExpired { floor },
+        OwnerReadError::CursorExpired { floor } => {
+            SegRefusal::Owner(OwnerRefusal::CursorExpired { floor })
+        }
         OwnerReadError::Invalid => SegRefusal::Malformed,
         _ => SegRefusal::Busy,
     })
@@ -461,12 +531,23 @@ fn forged_split(signer: &Signer, request: &SegRequest) -> Vec<SegRequest> {
         Lsn(at.0 - 1),
         seal.previous,
         first,
-        logkeeper_contract::plain_root(*at, std::iter::once(records[0].plain_commit)).expect("one record"),
+        logkeeper_contract::plain_root(*at, std::iter::once(records[0].plain_commit))
+            .expect("one record"),
         seal.commit,
     );
-    let root = logkeeper_contract::plain_root(Lsn(at.0 + 1), records[1..].iter().map(|r| r.plain_commit))
-        .expect("bounded batch");
-    let tail = BatchSeal::sign_batch(signer, *segment, seal.last, *at, first, seal.chain, root, seal.commit);
+    let root =
+        logkeeper_contract::plain_root(Lsn(at.0 + 1), records[1..].iter().map(|r| r.plain_commit))
+            .expect("bounded batch");
+    let tail = BatchSeal::sign_batch(
+        signer,
+        *segment,
+        seal.last,
+        *at,
+        first,
+        seal.chain,
+        root,
+        seal.commit,
+    );
     vec![
         SegRequest::Append {
             segment: *segment,
@@ -527,8 +608,14 @@ impl KeeperPort for MemoryPort {
             // One scheduling point each way, so concurrent callers interleave.
             tokio::task::yield_now().await;
             let reply = match request {
-                SegRequest::AdvancePosition { stream, hold: Some(hold), .. } => {
-                    self.keepers.hold_position(&self.caller, keeper, &stream, hold).await
+                SegRequest::Owner(OwnerRequest::Tail {
+                    stream,
+                    hold: Some(hold),
+                    ..
+                }) => {
+                    self.keepers
+                        .hold_position(&self.caller, keeper, &stream, hold)
+                        .await
                 }
                 request => self.keepers.deliver(&self.caller, keeper, request),
             };

@@ -1,3 +1,5 @@
+use crate::OwnerMutation;
+use crate::{OwnerRefusal, OwnerReply, OwnerRequest};
 use std::collections::HashSet;
 
 use logkeeper_contract::{
@@ -7,7 +9,7 @@ use logkeeper_contract::{
 };
 
 use super::{STORE_VERSION, VERSION};
-use crate::segment::{Event, Fencing, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState};
+use crate::segment::{Event, Fencing, SegRefusal, SegReply, SegRequest, SegState};
 
 enum WireWriter {
     Bytes(Vec<u8>),
@@ -285,9 +287,16 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.blob(cell.as_str().as_bytes());
             out.put(nonce);
         }
-        SegRequest::ReadAdvances {
+        SegRequest::Owner(owner) => encode_owner_request(&mut out, owner),
+    }
+    out.finish()
+}
+
+fn encode_owner_request(out: &mut WireWriter, request: &OwnerRequest) {
+    match request {
+        OwnerRequest::Read {
             stream,
-            view,
+            epoch,
             cursor,
             delivered,
             interval,
@@ -295,7 +304,7 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
         } => {
             out.u8(15);
             out.stream(stream);
-            out.u64(*view);
+            out.u64(*epoch);
             out.u8(u8::from(cursor.is_some()));
             if let Some(cursor) = cursor {
                 out.cursor(cursor);
@@ -307,7 +316,7 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                 out.vector(vector);
             }
         }
-        SegRequest::AdvanceRoutes {
+        OwnerRequest::Routes {
             scope,
             interval,
             held,
@@ -320,13 +329,13 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                 out.stream(stream);
             }
         }
-        SegRequest::AdvanceReplayVector { cursor } => {
+        OwnerRequest::ReplayCursor { cursor } => {
             out.u8(18);
             out.cursor(cursor);
         }
-        SegRequest::ReplayAdvances {
+        OwnerRequest::Replay {
             stream,
-            view,
+            epoch,
             interval,
             after,
             through,
@@ -335,7 +344,7 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
         } => {
             out.u8(19);
             out.stream(stream);
-            out.u64(*view);
+            out.u64(*epoch);
             out.range(interval);
             out.vector(after);
             out.vector(through);
@@ -345,10 +354,14 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             }
             out.u32(*limit);
         }
-        SegRequest::AdvancePosition { stream, view, hold } => {
+        OwnerRequest::Tail {
+            stream,
+            epoch,
+            hold,
+        } => {
             out.u8(16);
             out.stream(stream);
-            out.u64(*view);
+            out.u64(*epoch);
             out.u8(u8::from(hold.is_some()));
             if let Some(hold) = hold {
                 out.u128(hold.generation);
@@ -356,14 +369,14 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                 out.u32(hold.bound_ms);
             }
         }
-        SegRequest::OwnerAdvance {
+        OwnerRequest::Apply {
             stream,
-            view,
+            epoch,
             mutation,
         } => {
             out.u8(14);
             out.stream(stream);
-            out.u64(*view);
+            out.u64(*epoch);
             match mutation {
                 OwnerMutation::Backfill {
                     source,
@@ -437,7 +450,6 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             }
         }
     }
-    out.finish()
 }
 
 fn encode_refusal(out: &mut WireWriter, refusal: &SegRefusal) {
@@ -482,7 +494,7 @@ fn encode_refusal(out: &mut WireWriter, refusal: &SegRefusal) {
             out.u8(20);
             out.seal(seal);
         }
-        SegRefusal::CursorExpired { floor } => {
+        SegRefusal::Owner(OwnerRefusal::CursorExpired { floor }) => {
             out.u8(21);
             out.cursor(floor);
         }
@@ -565,11 +577,17 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
             out.u64(witness.at_us as u64);
             out.put_encoded(|out| witness.signature.put(out));
         }
-        SegReply::OwnerPage(page) => {
+        SegReply::Owner(owner) => encode_owner_reply(out, owner),
+    }
+}
+
+fn encode_owner_reply(out: &mut WireWriter, request: &OwnerReply) {
+    match request {
+        OwnerReply::Page(page) => {
             out.u8(0x8C);
             out.owner_page(page);
         }
-        SegReply::AdvanceRoutes(routing) => {
+        OwnerReply::Routes(routing) => {
             out.u8(0x8F);
             out.u64(routing.view);
             out.u32(u32::try_from(routing.routes.len()).expect("owner route count"));
@@ -582,7 +600,7 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
                 }
             }
         }
-        SegReply::AdvanceLoad(load) => {
+        OwnerReply::Load(load) => {
             out.u8(0x8E);
             out.u8(u8::from(load.hot_key.is_some()));
             if let Some(key) = &load.hot_key {
@@ -594,11 +612,11 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
                 out.put(&at.to_be_bytes());
             }
         }
-        SegReply::AdvanceReplayVector(vector) => {
+        OwnerReply::ReplayCursor(vector) => {
             out.u8(0x90);
             out.vector(vector);
         }
-        SegReply::AdvanceReplayPage(page) => {
+        OwnerReply::ReplayPage(page) => {
             out.u8(0x91);
             out.u8(u8::from(page.more));
             out.u32(u32::try_from(page.changes.len()).expect("advance replay count"));
@@ -610,12 +628,12 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
                 out.lsn(change.committed);
             }
         }
-        SegReply::AdvancePosition(cursor) => {
+        OwnerReply::Tail(cursor) => {
             out.u8(0x8D);
             out.cursor(cursor);
         }
-        SegReply::AdvanceElapsed => out.u8(0x92),
-        SegReply::OwnerAdvanced { seq } => {
+        OwnerReply::Elapsed => out.u8(0x92),
+        OwnerReply::Applied { seq } => {
             out.u8(0x8B);
             out.u64(*seq);
         }

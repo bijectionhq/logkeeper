@@ -1,3 +1,4 @@
+use logkeeper_proto::{OwnerReply, OwnerRequest};
 use std::sync::Arc;
 
 use logkeeper_contract::{
@@ -164,13 +165,13 @@ impl AdvanceForwarder {
         &self,
         owner: KeeperId,
     ) -> Result<OwnerCursor, OwnerReadError> {
-        let request = SegRequest::OwnerAdvance {
+        let request = SegRequest::Owner(OwnerRequest::Apply {
             stream: self.stream.clone(),
-            view: self.view,
+            epoch: self.view,
             mutation: OwnerMutation::Origin,
-        };
+        });
         match call(self.transport.as_ref(), owner, &request).await {
-            Ok(SegReply::AdvancePosition(cursor))
+            Ok(SegReply::Owner(OwnerReply::Tail(cursor)))
                 if cursor.stream == self.stream && cursor.owner == owner && cursor.seq == 0 =>
             {
                 Ok(cursor)
@@ -185,13 +186,13 @@ impl AdvanceForwarder {
     }
 
     pub(crate) async fn traffic(&self, owner: KeeperId) -> Result<RangeTraffic, OwnerReadError> {
-        let request = SegRequest::OwnerAdvance {
+        let request = SegRequest::Owner(OwnerRequest::Apply {
             stream: self.stream.clone(),
-            view: self.view,
+            epoch: self.view,
             mutation: OwnerMutation::Load,
-        };
+        });
         match call(self.transport.as_ref(), owner, &request).await {
-            Ok(SegReply::AdvanceLoad(load)) => Ok(load),
+            Ok(SegReply::Owner(OwnerReply::Load(load))) => Ok(load),
             Ok(SegReply::Refused(SegRefusal::Busy)) => Err(OwnerReadError::Busy),
             Ok(SegReply::Refused(SegRefusal::PeerExpired | SegRefusal::Stopping)) => {
                 Err(OwnerReadError::Unavailable)
@@ -312,13 +313,13 @@ impl AdvanceForwarder {
     }
 
     async fn send(&self, owner: KeeperId, mutation: OwnerMutation) -> Result<u64, OwnerReadError> {
-        let request = SegRequest::OwnerAdvance {
+        let request = SegRequest::Owner(OwnerRequest::Apply {
             stream: self.stream.clone(),
-            view: self.view,
+            epoch: self.view,
             mutation,
-        };
+        });
         match call(self.transport.as_ref(), owner, &request).await {
-            Ok(SegReply::OwnerAdvanced { seq }) => Ok(seq),
+            Ok(SegReply::Owner(OwnerReply::Applied { seq })) => Ok(seq),
             Ok(SegReply::Refused(SegRefusal::Busy)) => Err(OwnerReadError::Busy),
             Ok(SegReply::Refused(SegRefusal::PeerExpired | SegRefusal::Stopping)) => {
                 Err(OwnerReadError::Unavailable)

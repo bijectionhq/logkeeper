@@ -314,7 +314,9 @@ fn refusal_error(refusal: SegRefusal) -> Refusal {
         SegRefusal::Forged | SegRefusal::PlainRootMismatch { .. } => Refusal::Corrupted,
         SegRefusal::Equivocated { .. } => Refusal::Corrupted,
         SegRefusal::Expired => Refusal::Expired,
-        SegRefusal::CursorExpired { floor } => Refusal::CursorExpired { floor },
+        SegRefusal::Owner(logkeeper_proto::OwnerRefusal::CursorExpired { floor }) => {
+            Refusal::CursorExpired { floor }
+        }
         SegRefusal::NotMember
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }

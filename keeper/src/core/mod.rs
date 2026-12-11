@@ -27,18 +27,18 @@
 
 mod append;
 mod apply;
-mod retention;
 mod fence;
 mod genesis;
 mod live;
 mod read;
+mod retention;
 mod trim;
 
 use std::collections::{BTreeSet, HashMap};
 
 use logkeeper_contract::{
-    CellId, Digest32, IdentitySigner, IdentityVerifier, KeeperId, Lsn, Predecessor,
-    SegmentGenesis, SegmentId,
+    CellId, Digest32, IdentitySigner, IdentityVerifier, KeeperId, Lsn, Predecessor, SegmentGenesis,
+    SegmentId,
 };
 
 use logkeeper_law as law;
@@ -109,7 +109,15 @@ pub(crate) fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn Identit
             base.0 >= 1
                 && base.0 - 1 <= end.0
                 && fence
-                    .admits_for(*id, Lsn(base.0 - 1), members, *end, chain, logkeeper_contract::Admit::Fenced, verifier)
+                    .admits_for(
+                        *id,
+                        Lsn(base.0 - 1),
+                        members,
+                        *end,
+                        chain,
+                        logkeeper_contract::Admit::Fenced,
+                        verifier,
+                    )
                     .is_ok()
                 && checkpoint.as_ref().is_none_or(|cp| {
                     cp.db.same_database(&genesis.db)
@@ -222,8 +230,7 @@ impl Segments {
         wall_us: i64,
         request: SegRequest,
     ) -> (SegReply, Vec<Event>) {
-        if matches!(request, SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. } | SegRequest::AdvancePosition { .. } | SegRequest::AdvanceRoutes { .. }
-            | SegRequest::AdvanceReplayVector { .. } | SegRequest::ReplayAdvances { .. } | SegRequest::OwnerAdvance { .. }) {
+        if matches!(request, SegRequest::Witness { .. } | SegRequest::Owner(_)) {
             return refused(SegRefusal::Malformed);
         }
         let expired = self.expire(now_ms);
@@ -243,8 +250,7 @@ impl Segments {
     ) -> Decision {
         match request {
             SegRequest::Genesis { genesis } => return self.genesis(caller, now_ms, genesis),
-            SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. } | SegRequest::AdvancePosition { .. } | SegRequest::AdvanceRoutes { .. }
-            | SegRequest::AdvanceReplayVector { .. } | SegRequest::ReplayAdvances { .. } | SegRequest::OwnerAdvance { .. } => {
+            SegRequest::Witness { .. } | SegRequest::Owner(_) => {
                 return refused(SegRefusal::Malformed);
             }
             _ => {}
@@ -253,15 +259,18 @@ impl Segments {
             return refused(SegRefusal::Malformed);
         };
         let (live, writer, scoped) = match Self::live_request(
-            &mut self.slots, self.identity.signer(), caller, id, &request, wall_us,
+            &mut self.slots,
+            self.identity.signer(),
+            caller,
+            id,
+            &request,
+            wall_us,
         ) {
             Ok(live) => live,
             Err(decision) => return decision,
         };
         let decision = match request {
-            SegRequest::Genesis { .. } | SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. } | SegRequest::AdvancePosition { .. } | SegRequest::AdvanceRoutes { .. }
-            | SegRequest::AdvanceReplayVector { .. } | SegRequest::ReplayAdvances { .. }
-            | SegRequest::OwnerAdvance { .. } => {
+            SegRequest::Genesis { .. } | SegRequest::Witness { .. } | SegRequest::Owner(_) => {
                 unreachable!("handled in decide")
             }
             SegRequest::Append {
@@ -269,7 +278,13 @@ impl Segments {
             } => Self::append(live, writer, now_ms, wall_us, at, records, seal),
             SegRequest::Beacon { seal, .. } => Self::beacon(live, writer, now_ms, seal),
             SegRequest::Fence { .. } => Self::fence(
-                live, writer, scoped, now_ms, wall_us, self.quiet_ms, self.identity.signer(),
+                live,
+                writer,
+                scoped,
+                now_ms,
+                wall_us,
+                self.quiet_ms,
+                self.identity.signer(),
             ),
             SegRequest::Repair {
                 at, records, seals, ..
