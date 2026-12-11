@@ -90,10 +90,10 @@ segment compare the full `DbRef`. Its guarantees:
     check (`base <= n.base`, `law::orphan_deletable`). Orphans left by a crashed
     or restarted process are found by the listing, not only from memory.
 - **Append & read encryption inside `Log`:**
-  - `Log::append` seals each record payload under `K_S` using AES-256-GCM
-    (`ring`) with a fresh random 96-bit nonce. The sealed record is
-    `masking u8 ‖ nonce (12) ‖ ct ‖ tag (16)`, and the masking bit is also in
-    the AAD `payload_aad(segment, position, masking)` binds the segment, position and masking bit under the [payload context](CONTRACT.md#8-format--wire-versions-hard-cutover).
+  - `Writer::send` seals each record payload under `K_S` using AES-256-GCM
+    with a fresh random 96-bit nonce. The associated data binds the segment,
+    position and masking bit. The [format table](CONTRACT.md#8-format--wire-versions-hard-cutover)
+    specifies the ciphertext layout and domain.
   - **Masking bit:** the leaf is `ciphertext_leaf(record.masking, sealed) =
     SHA-256(record.masking as u8 ‖ sealed)`. Every batch seal, checkpoint
     and inclusion proof binds the masking bit without `K_S`. `Record` keeps

@@ -87,7 +87,7 @@ The terminal and write-outcome rules apply to every implementation.
   - `SegmentHeader` is the fixed-size commitment to every field of
     `SegmentGenesis`, replacing `predecessor` with `predecessor_digest = SHA-256(predecessor.bytes())`.
   - `SegmentGenesis::id() == SegmentHeader::id()`: first 16 bytes of
-    `SHA-256("logkeeper/segment/v22\0" ‖ SegmentHeader::bytes())`.
+    the hash of the canonical header under the segment ID context in §8.
   - `Predecessor` is one of:
     - `Empty`: first segment woken from `Cold { basis: Empty }`.
     - `Checkpoint(Box<Checkpoint>)`: woken from `Cold { basis: Checkpoint(cp) }`.
@@ -183,15 +183,16 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
       fn delete<'a>(&'a self, db: &'a DbRef, segment: SegmentId)
           -> BoxFuture<'a, Result<(), SegmentKeyError>>;
       // The live keys of `db`, by listing `keys/<domain>/db/<db>/seg/` only.
-      fn list<'a>(&'a self, db: &'a DbRef)
+      fn list<'a>(&'a self, db: DbId)
           -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>;
   }
   ```
 - **Production implementation (`keyhome::SegmentKeys`):**
   - Stores `K_S` create-only at `keys/<domain>/db/<db:032x>/seg/<segment:032x>`
-    (SCALE-v1 S4), recording the head version its CAS expects (KS-ORPHAN-v1),
-    wrapped with AES-256-GCM (AAD binding `(pool, db, segment, expected)`) under
-    a per-pool KEK at `keys/<domain>/kek/<pool>`.
+    and records the head version its CAS expects. The envelope authenticates
+    the pool whose KEK at `keys/<domain>/kek/<pool>` wraps it with AES-256-GCM.
+    Listing authenticates each envelope under its recorded pool's KEK.
+    A segment read names the pool from that segment's genesis.
   - The pool KEK is wrapped via KMS once and cached per node: **zero KMS calls
     per segment**.
   - Readers (`read`, `feed`, recovery) fetch `K_S` and cache it for at most
@@ -210,9 +211,8 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
     CAS (`drop_orphans` / `drop_orphan_key`).
   - On `append`, `Log` seals every record payload under `K_S` with AES-256-GCM
     (`ring`) and a fresh random 96-bit nonce (`seal_record_payload`, sealed
-    format `masking u8 || nonce || ct || tag`), binding `(segment, position,
-    masking)` in `payload_aad` (`"logkeeper/payload/v2\0" ‖ segment u128 ‖
-    position u64 ‖ masking u8`) as well.
+    format in §8). The associated data binds the segment, position and
+    masking bit.
   - **Masking bit, single source on the log:** a sealed `Record`'s `masking`
     must equal `bytes[0]` (`Record::sealed`, `Record::masking_matches_sealed`).
     Keepers refuse a mismatch on `Append` and `Repair` (`Malformed`; flipping
@@ -454,3 +454,4 @@ eligible owners establish that the required replay position has expired.
 | Placement hint and trie summary | `"logkeeper/keeper-hint/v7\0"` and `"logkeeper/hint-bucket/v1\0"` | [Hint](../../proto/src/hint.rs) |
 | Directory delta, head and lease | `LKVIEW03`, `LKVHEAD3` and `LKLEASE1` | [View codec](../../proto/src/directory/view/codec.rs) and [lease](../../proto/src/directory/view_lease.rs) |
 | Key-home envelopes and keyring | `RKH1` live envelope, `RKX1` tombstone, `KEYRING_FORMAT = 3` | [Key home](../../keyhome/src/home.rs) and [keyring](../../keyhome/src/keyring/format.rs) |
+| Segment key envelope | Format 3 records the wrapping pool and uses `"logkeeper/keyhome/seg/v3\0"`. | [Segment keys](../../keyhome/src/segment.rs) |
