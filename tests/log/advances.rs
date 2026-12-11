@@ -263,8 +263,35 @@ async fn a_held_read_chains_bounded_holds_and_checks_the_owner_tail() {
         );
     }
 
-    // Outside the log's pool the read is refused before any call.
-    let foreign = OwnerCursor {
+    // Outside the log's cell (or in a reserved pool) the read is refused
+    // before any call.
+    for scope in [
+        Scope {
+            cell: logkeeper_contract::CellId::new("other-cell").unwrap(),
+            pool: pool(),
+        },
+        Scope {
+            cell: cell(),
+            pool: PoolId::new(PoolId::KEEPERS).unwrap(),
+        },
+    ] {
+        let foreign = OwnerCursor {
+            stream: AdvanceStream {
+                scope,
+                ..stream.clone()
+            },
+            ..cursor.clone()
+        };
+        assert_eq!(
+            log.await_advance(1, &foreign, Duration::from_secs(5)).await,
+            Err(Refusal::NotInScope)
+        );
+    }
+    assert_eq!(elapsed.bounds.lock().unwrap().len(), 3);
+
+    // R88: another pool of the cell is sent to its owner, which decides the
+    // storage domain from the certificate; its `NotInScope` is the answer.
+    let across = OwnerCursor {
         stream: AdvanceStream {
             scope: Scope {
                 cell: cell(),
@@ -274,9 +301,15 @@ async fn a_held_read_chains_bounded_holds_and_checks_the_owner_tail() {
         },
         ..cursor
     };
+    let refusing = Arc::new(HoldPort {
+        reply: SegReply::Refused(SegRefusal::NotInScope),
+        bounds: Default::default(),
+    });
     assert_eq!(
-        log.await_advance(1, &foreign, Duration::from_secs(5)).await,
+        client(refusing.clone())
+            .await_advance(1, &across, Duration::from_secs(5))
+            .await,
         Err(Refusal::NotInScope)
     );
-    assert_eq!(elapsed.bounds.lock().unwrap().len(), 3);
+    assert_eq!(refusing.bounds.lock().unwrap().len(), 1);
 }

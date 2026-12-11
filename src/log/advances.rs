@@ -33,7 +33,9 @@ impl PoolFeed for Log {
     ) -> BoxFuture<'a, ReadResult<OwnerCursor>> {
         Box::pin(async move {
             self.check_advance_scope(stream)?;
+            let scope = OutOfScope::default();
             read_advance_owners(stream, owners, &stream.range, None, 1, |owner, _, _| {
+                let scope = scope.clone();
                 Box::pin(async move {
                     let request = SegRequest::Owner(OwnerRequest::Tail {
                         stream: stream.clone(),
@@ -47,13 +49,13 @@ impl PoolFeed for Log {
                             complete_through: None,
                             successors: Vec::new(),
                         }),
-                        reply => Err(read_error(reply)),
+                        reply => Err(scope.read_error(reply)),
                     }
                 })
             })
             .await
             .map(|page| page.next)
-            .map_err(refusal)
+            .map_err(|error| scope.refusal(error))
         })
     }
 
@@ -91,6 +93,9 @@ impl PoolFeed for Log {
                             return Ok(HeldAdvance::Elapsed);
                         }
                     }
+                    // R88: the owner serves another pool's feed only to that
+                    // pool's storage domain.
+                    Ok(SegReply::Refused(SegRefusal::NotInScope)) => return Err(Refusal::NotInScope),
                     reply => return Err(refusal(read_error(reply))),
                 }
             }
@@ -150,6 +155,7 @@ impl Log {
         limit: usize,
     ) -> ReadResult<OwnerPage> {
         self.check_advance_scope(stream)?;
+        let scope = OutOfScope::default();
         read_advance_owners(
             stream,
             owners,
@@ -157,6 +163,7 @@ impl Log {
             cursor,
             limit,
             |owner, cursor, limit| {
+                let scope = scope.clone();
                 Box::pin(async move {
                     let request = SegRequest::Owner(OwnerRequest::Read {
                         stream: stream.clone(),
@@ -167,8 +174,12 @@ impl Log {
                         limit: limit as u32,
                     });
                     match self.call(owner, request).await {
+                        // R88: every advance names this node's domain; an
+                        // owner serving another domain's pool is corrupt.
                         Ok(SegReply::Owner(OwnerReply::Page(page)))
-                            if delivered.is_none_or(|vector| {
+                            if page.entries.iter().all(|entry| {
+                                entry.advance.evidence.genesis.domain == self.heads.domain
+                            }) && delivered.is_none_or(|vector| {
                                 page.entries.iter().all(|entry| {
                                     vector
                                         .get(&entry.advance.source)
@@ -181,13 +192,13 @@ impl Log {
                         Ok(SegReply::Refused(SegRefusal::Owner(OwnerRefusal::CursorExpired {
                             floor,
                         }))) => Err(OwnerReadError::CursorExpired { floor }),
-                        reply => Err(read_error(reply)),
+                        reply => Err(scope.read_error(reply)),
                     }
                 })
             },
         )
         .await
-        .map_err(refusal)
+        .map_err(|error| scope.refusal(error))
     }
 
     pub async fn advance_replay_vector(&self, cursor: &OwnerCursor) -> ReadResult<AdvanceVector> {
@@ -281,11 +292,12 @@ impl Log {
             .unwrap_or(Refusal::Unreachable))
     }
 
+    /// R88 `Domain`: any data pool of this cell. A stream names no domain,
+    /// so the owner decides it from this node's certificate (it serves
+    /// another pool's feed only to that pool's domain), and every page entry
+    /// is checked against this node's domain ([`Self::advances_from`]).
     fn check_advance_scope(&self, stream: &AdvanceStream) -> ReadResult<()> {
-        if self.heads.cell != stream.scope.cell
-            || self.heads.pool != stream.scope.pool
-            || stream.scope.pool.is_reserved()
-        {
+        if self.heads.cell != stream.scope.cell || stream.scope.pool.is_reserved() {
             return Err(Refusal::NotInScope);
         }
         Ok(())
@@ -299,6 +311,29 @@ fn read_error(reply: Result<SegReply, crate::PortError>) -> OwnerReadError {
             OwnerReadError::Unavailable
         }
         _ => OwnerReadError::Invalid,
+    }
+}
+
+/// Whether an owner answered `NotInScope` (R88: another pool's feed read
+/// from outside its storage domain). [`read_advance_owners`] sees it as
+/// `Invalid`, which ends the read; the caller then answers `NotInScope`.
+#[derive(Clone, Default)]
+struct OutOfScope(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl OutOfScope {
+    fn read_error(&self, reply: Result<SegReply, crate::PortError>) -> OwnerReadError {
+        if matches!(reply, Ok(SegReply::Refused(SegRefusal::NotInScope))) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        read_error(reply)
+    }
+
+    fn refusal(&self, error: OwnerReadError) -> Refusal {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            Refusal::NotInScope
+        } else {
+            refusal(error)
+        }
     }
 }
 

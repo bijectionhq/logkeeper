@@ -35,7 +35,7 @@ where
     assert_eq!(cursor.seq, 0);
     assert_eq!(cursor.owner, owners[0]);
     assert_eq!(
-        harness.outsider().advances(&stream, 1, &owners, None, &stream.range, 1).await,
+        harness.stranger().advances(&stream, 1, &owners, None, &stream.range, 1).await,
         Err(Refusal::NotInScope)
     );
 
@@ -105,6 +105,11 @@ where
     };
     assert!(tail.passed_by(&next));
     assert_eq!(next.owner, tail.owner);
-    // Outside the reader's pool the held read is refused, as every read is.
-    assert_eq!(harness.outsider().await_advance(1, &tail, Duration::from_millis(20)).await, Err(Refusal::NotInScope));
+    // R88: another pool of the storage domain reads the feed (once the
+    // owner has seen the pool's domain, as here); another domain is refused,
+    // as every read is.
+    let across = harness.outsider();
+    assert!(across.advance_position(&stream, 1, &owners).await.unwrap().seq >= next.seq);
+    assert!(across.await_advance(1, &next, Duration::from_millis(20)).await.is_ok());
+    assert_eq!(harness.stranger().await_advance(1, &tail, Duration::from_millis(20)).await, Err(Refusal::NotInScope));
 }

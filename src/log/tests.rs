@@ -49,18 +49,34 @@ impl World {
     }
 
     fn handle(&self, n: u8, pool: PoolId, roots: Arc<dyn RootFetch>) -> Log {
+        self.handle_in(n, pool, logkeeper_contract::DomainId::new("domain").unwrap(), roots)
+    }
+
+    /// Node `n`'s log in `pool`, its certificate naming storage domain `domain`.
+    fn handle_in(
+        &self,
+        n: u8,
+        pool: PoolId,
+        domain: logkeeper_contract::DomainId,
+        roots: Arc<dyn RootFetch>,
+    ) -> Log {
         let mut config = LogConfig::new(Q);
         config.call_timeout = Duration::from_millis(200);
         config.retries = 1;
         config.fresh_deadline = Q * 3;
         let mut log = Log::new(
-            self.keepers
-                .port(key(n), NodeId(u128::from(n)), cell(), pool.clone()),
+            self.keepers.port_in(
+                key(n),
+                NodeId(u128::from(n)),
+                cell(),
+                Some(domain.clone()),
+                pool.clone(),
+            ),
             self.registers.clone(),
             self.keys.clone(),
             KeeperSet::new(self.keepers.members()),
             cell(),
-            logkeeper_contract::DomainId::new("domain").unwrap(),
+            domain,
             pool,
             config,
             self.keepers.identities(),
@@ -84,8 +100,19 @@ impl LogHarness for World {
     fn node_with(&self, n: u8, roots: Arc<dyn RootFetch>) -> Log {
         self.handle(n, pool(), roots)
     }
+    fn node_in(&self, n: u8, pool: PoolId) -> Log {
+        self.handle(n, pool, Arc::new(NoRoots))
+    }
     fn outsider(&self) -> Log {
         self.handle(0xee, PoolId::new("elsewhere").unwrap(), Arc::new(NoRoots))
+    }
+    fn stranger(&self) -> Log {
+        self.handle_in(
+            0xef,
+            PoolId::new("strangers").unwrap(),
+            logkeeper_contract::DomainId::new("other-domain").unwrap(),
+            Arc::new(NoRoots),
+        )
     }
     fn db(&self, n: u128) -> DbRef {
         DbRef {

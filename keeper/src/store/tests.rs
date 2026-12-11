@@ -1133,6 +1133,21 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
         0
     );
     assert_eq!(read(&owner, &peer, None), refused);
+    // R88: another data pool of the cell reads the feed only once this owner
+    // has learned the stream pool's domain (fail closed before).
+    let other_pool = Caller {
+        node: NodeId(7),
+        scope: Scope {
+            pool: PoolId::new("p2").unwrap(),
+            ..caller().scope
+        },
+        ..caller()
+    };
+    let other_domain = Caller {
+        domain: Some(logkeeper_contract::DomainId::new("other").unwrap()),
+        ..other_pool.clone()
+    };
+    assert_eq!(read(&owner, &other_pool, None), refused);
     assert_eq!(tail(&owner), busy);
     assert_eq!(send(&owner, start.clone()), ack(0));
     assert_eq!(read(&owner, &caller(), None), busy);
@@ -1215,6 +1230,39 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
         tail(&owner),
         SegReply::Owner(OwnerReply::Tail(second.next.clone()))
     );
+    // R88: the reopened owner learned the pool's domain from the forwarded
+    // geneses and the own-pool reader: a same-domain reader of another pool
+    // reads the feed and its tail; another domain or a reserved pool never.
+    let SegReply::Owner(OwnerReply::Page(across)) = read(&owner, &other_pool, None) else {
+        panic!("a same-domain reader of another pool reads the pool feed");
+    };
+    assert_eq!(across.entries[0].advance, entries[0]);
+    assert_eq!(
+        owner
+            .step(
+                &other_pool,
+                SegRequest::Owner(OwnerRequest::Tail {
+                    stream: stream.clone(),
+                    epoch: 1,
+                    hold: None,
+                }),
+            )
+            .unwrap(),
+        SegReply::Owner(OwnerReply::Tail(second.next.clone()))
+    );
+    assert_eq!(read(&owner, &other_domain, None), refused);
+    assert_eq!(
+        read(
+            &owner,
+            &Caller {
+                domain: None,
+                ..other_pool.clone()
+            },
+            None
+        ),
+        refused
+    );
+    assert_eq!(read(&owner, &peer, None), refused);
     let position = OwnerCursor {
         stream: stream.clone(),
         generation: 4,

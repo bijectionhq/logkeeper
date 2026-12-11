@@ -173,8 +173,18 @@ impl LogHarness for World {
     fn node_with(&self, n: u8, roots: Arc<dyn RootFetch>) -> Log {
         self.log_with(n, pool(), roots)
     }
+    fn node_in(&self, n: u8, pool: PoolId) -> Log {
+        self.log_in(n, pool)
+    }
     fn outsider(&self) -> Log {
         self.log_in(0xee, PoolId::new("elsewhere").unwrap())
+    }
+    fn stranger(&self) -> Log {
+        self.log_in_domain(
+            0xef,
+            PoolId::new("strangers").unwrap(),
+            logkeeper_contract::DomainId::new("other-domain").unwrap(),
+        )
     }
     fn db(&self, n: u128) -> DbRef {
         World::db(self, n)

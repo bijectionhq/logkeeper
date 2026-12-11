@@ -71,4 +71,39 @@ pub fn fixture_plain_root(
 }
 
 pub use fault_registers::{FaultRegisters, RegisterFaults};
+
+/// R88 live cross-pool takeover, as a capability the conformance suite
+/// drives over any implementation: `Log::take_over` and
+/// [`MemoryLog::take_over`] (and [`FaultLog`] over either, a `seal` fault
+/// failing it once).
+pub trait TakeOver: Send + Sync {
+    /// Takes `source` (another pool of this handle's cell and storage
+    /// domain) over into this handle's pool, live, from head version
+    /// `expected` (see `Log::take_over`).
+    fn take_over<'a>(
+        &'a self,
+        source: &'a logkeeper_contract::DbRef,
+        expected: logkeeper_contract::HeadVersion,
+    ) -> logkeeper_contract::BoxFuture<'a, logkeeper_contract::WriteResult<logkeeper_contract::Sealed>>;
+}
+
+impl TakeOver for logkeeper::Log {
+    fn take_over<'a>(
+        &'a self,
+        source: &'a logkeeper_contract::DbRef,
+        expected: logkeeper_contract::HeadVersion,
+    ) -> logkeeper_contract::BoxFuture<'a, logkeeper_contract::WriteResult<logkeeper_contract::Sealed>> {
+        Box::pin(logkeeper::Log::take_over(self, source, expected))
+    }
+}
+
+impl TakeOver for MemoryLog {
+    fn take_over<'a>(
+        &'a self,
+        source: &'a logkeeper_contract::DbRef,
+        expected: logkeeper_contract::HeadVersion,
+    ) -> logkeeper_contract::BoxFuture<'a, logkeeper_contract::WriteResult<logkeeper_contract::Sealed>> {
+        Box::pin(MemoryLog::take_over(self, source, expected))
+    }
+}
 pub use memory_hints::MemoryHints;

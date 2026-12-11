@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use logkeeper_contract::{
-    AdvanceReplayPoint, AdvanceStream, AdvanceVector, Caller, CellId, Digest32, FeedKeyRange,
+    AdvanceReplayPoint, AdvanceStream, AdvanceVector, Caller, CellId, Digest32, DomainId, FeedKeyRange,
     KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, RangeTraffic, Scope, SourceIncarnation,
     root_digest,
 };
@@ -20,6 +20,16 @@ use crate::store::{durability::sync_directory, format::ensure_dir};
 
 const MAINTENANCE_BATCH: usize = 16;
 const MAX_QUEUED_CATCHUPS: usize = 4096;
+
+/// What an owner knows of a data pool's storage domain (R88): learned only
+/// from CA-attested sources, never from a reader. A pool's domain binding is
+/// create-only, so two different observations mean corruption; the pool is
+/// then never read across pools again by this owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PoolDomain {
+    Bound(DomainId),
+    Conflicting,
+}
 
 #[derive(Default)]
 struct Slot {
@@ -148,6 +158,12 @@ pub(in crate::store) struct OwnerJournals {
     holds: Holds,
     advance_work: Arc<tokio::sync::Notify>,
     maintenance_changed: tokio::sync::Notify,
+    /// Each data pool's storage domain (R88), learned from an own-pool
+    /// caller's certificate and from forwarded segment geneses (whose domain
+    /// keepers admitted only from a creator certified in it). In memory only:
+    /// after a restart a pool is read across pools again once either source
+    /// shows its domain, and refused (`NotInScope`, fail closed) until then.
+    pool_domains: Mutex<HashMap<Scope, PoolDomain>>,
 }
 
 impl OwnerJournals {
@@ -173,7 +189,50 @@ impl OwnerJournals {
             holds: Holds::new(MAX_HELD_ADVANCES),
             advance_work,
             maintenance_changed: tokio::sync::Notify::new(),
+            pool_domains: Mutex::default(),
         })
+    }
+
+    /// Record that the data pool `scope` belongs to `domain`.
+    fn learn_domain(&self, scope: &Scope, domain: &DomainId) {
+        if scope.pool.is_reserved() {
+            return;
+        }
+        let mut domains = self.pool_domains.lock();
+        match domains.get(scope) {
+            None => {
+                domains.insert(scope.clone(), PoolDomain::Bound(domain.clone()));
+            }
+            Some(PoolDomain::Bound(known)) if known == domain => {}
+            Some(_) => {
+                domains.insert(scope.clone(), PoolDomain::Conflicting);
+            }
+        }
+    }
+
+    /// R88 `Domain` scope for pool-feed reads of `scope` (`Read`, `Tail`
+    /// and its held form, `Replay`, `ReplayCursor`, `Routes`): this cell's
+    /// data pool, read by its own pool, or by another data pool of this cell
+    /// whose certificate names the domain this owner has learned for
+    /// `scope`. An own-pool reader's certificate teaches the binding.
+    fn feed_reader_in_scope(&self, caller: &Caller, scope: &Scope) -> bool {
+        if self.cell.as_ref() != Some(&scope.cell)
+            || caller.scope.cell != scope.cell
+            || scope.pool.is_reserved()
+            || caller.scope.pool.is_reserved()
+        {
+            return false;
+        }
+        if caller.scope == *scope {
+            if let Some(domain) = &caller.domain {
+                self.learn_domain(scope, domain);
+            }
+            return true;
+        }
+        let Some(domain) = &caller.domain else {
+            return false;
+        };
+        matches!(self.pool_domains.lock().get(scope), Some(PoolDomain::Bound(known)) if known == domain)
     }
 
     /// Hold at most `limit` reads instead of [`MAX_HELD_ADVANCES`].
@@ -368,7 +427,23 @@ impl OwnerJournals {
                 _ => None,
             };
             let watermark = matches!(mutation, OwnerMutation::Watermark { .. });
+            // A forwarded genesis of this pool names the pool's domain
+            // (keepers admit a genesis only from a creator certified in it).
+            let forwarded = match &mutation {
+                OwnerMutation::Forward(advance)
+                    if advance.evidence.genesis.db.cell == stream.scope.cell
+                        && advance.evidence.genesis.db.pool == stream.scope.pool =>
+                {
+                    Some(advance.evidence.genesis.domain.clone())
+                }
+                _ => None,
+            };
             let reply = apply(journal, mutation, now_us, view)?;
+            if let Some(domain) = &forwarded
+                && matches!(reply, SegReply::Owner(OwnerReply::Applied { .. }))
+            {
+                self.learn_domain(&stream.scope, domain);
+            }
             if watermark && matches!(reply, SegReply::Owner(OwnerReply::Applied { .. })) {
                 journal.state.bind_view_members(view, &access.members);
             }
@@ -631,10 +706,7 @@ impl OwnerJournals {
         interval: &FeedKeyRange,
         held: &[AdvanceStream],
     ) -> SegReply {
-        if self.cell.as_ref() != Some(&scope.cell)
-            || caller.scope != *scope
-            || scope.pool.is_reserved()
-        {
+        if !self.feed_reader_in_scope(caller, scope) {
             return SegReply::Refused(SegRefusal::NotInScope);
         }
         if !interval.valid()
@@ -651,10 +723,7 @@ impl OwnerJournals {
     }
 
     fn authorize_read(&self, caller: &Caller, stream: &AdvanceStream) -> Option<SegRefusal> {
-        if self.cell.as_ref() != Some(&stream.scope.cell)
-            || caller.scope != stream.scope
-            || stream.scope.pool.is_reserved()
-        {
+        if !self.feed_reader_in_scope(caller, &stream.scope) {
             return Some(SegRefusal::NotInScope);
         }
         (!stream.range.valid()).then_some(SegRefusal::Malformed)

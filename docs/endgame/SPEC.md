@@ -221,7 +221,14 @@ cell. Segment requests are then authorized by the writer key (the genesis's
 the segment's; a domain verb (`Query`, `Read`, `Describe`, `PlainBatch`,
 `Fence`, `Repair`, `Drop`) needs its cell and domain, in any pool (R88). The
 segment's pool is never reserved, and a `Genesis` is admitted only from a
-creator whose certificate names its `domain`. The writer key authorizes only
+creator whose certificate names its `domain`. Pool-feed reads (owner
+`Read`, `Tail` and its held form, `Replay`, `ReplayCursor`, `Routes`) are
+domain verbs too: an owner serves a data pool's feed to that pool, or to a
+node of another data pool of the cell whose certificate names the domain the
+owner has learned for the fed pool, only from an own-pool certificate or an
+applied forwarded genesis; an unknown or conflicting binding is refused
+`NotInScope` (fail closed), and a client checks that every page entry names
+its own domain. The writer key authorizes only
 under a certificate in its own-pool scope: the right key under a certificate
 of another cell, domain or pool (a reissue, say) is refused `NotInScope` on
 every request, Append, Fence and Repair included. Fence replies verify only under a

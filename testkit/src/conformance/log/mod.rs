@@ -12,6 +12,7 @@ mod annex;
 mod checkpoint;
 mod drop;
 mod heads;
+mod live_move;
 mod reads;
 mod seals;
 mod split;
@@ -72,6 +73,16 @@ pub async fn run<H: LogHarness>(harness: &H) {
     seals::seal_holding_of_a_dropped_segment_is_punctured(harness).await;
 }
 
+/// R88 live cross-pool takeover and foreign endings, for an implementation
+/// that offers [`crate::TakeOver`].
+pub async fn run_live_move<H: LogHarness>(harness: &H)
+where
+    H::Log: crate::TakeOver,
+{
+    live_move::a_live_move_takes_a_hot_log_into_another_pool(harness).await;
+    live_move::foreign_endings_stay_inside_the_storage_domain(harness).await;
+}
+
 /// Exercises equivocation against a segment whose signer belongs to the test.
 pub async fn run_equivocation<H: LogHarness>(
     harness: &H,
@@ -88,7 +99,7 @@ mod tests {
 
     use logkeeper_contract::{CellId, DbId, DbRef, NoRoots, NodeId, PoolId, RootFetch};
 
-    use super::{LogHarness, run, run_advances, run_equivocation};
+    use super::{LogHarness, run, run_advances, run_equivocation, run_live_move};
     use crate::MemoryLog;
 
     struct Reference {
@@ -107,6 +118,16 @@ mod tests {
                 roots,
             )
         }
+        fn node_in(&self, n: u8, pool: PoolId) -> MemoryLog {
+            MemoryLog::handle(
+                &self.world,
+                self.key(n),
+                NodeId(u128::from(n)),
+                CellId::new("cell").unwrap(),
+                pool,
+                Arc::new(NoRoots),
+            )
+        }
         fn outsider(&self) -> MemoryLog {
             MemoryLog::handle(
                 &self.world,
@@ -114,6 +135,17 @@ mod tests {
                 NodeId(99),
                 CellId::new("cell").unwrap(),
                 PoolId::new("elsewhere").unwrap(),
+                Arc::new(NoRoots),
+            )
+        }
+        fn stranger(&self) -> MemoryLog {
+            MemoryLog::handle_in(
+                &self.world,
+                [0xef; 32],
+                NodeId(98),
+                CellId::new("cell").unwrap(),
+                logkeeper_contract::DomainId::new("other-domain").unwrap(),
+                PoolId::new("strangers").unwrap(),
                 Arc::new(NoRoots),
             )
         }
@@ -151,6 +183,7 @@ mod tests {
         };
         crate::test_support::block_on(async {
             run(&reference).await;
+            run_live_move(&reference).await;
             run_equivocation(&reference, |segment| {
                 reference.world.lock().unwrap().forge_resign(segment.id);
             })

@@ -59,6 +59,20 @@ impl AdvanceFeeds {
         self.changed.notify_waiters();
     }
 
+    /// The storage domain of `scope`'s pool as its forwarded geneses name it
+    /// (R88), or `None` if none was forwarded or two disagree (fail closed).
+    pub(crate) fn pool_domain(
+        &self, scope: &logkeeper_contract::Scope,
+    ) -> Option<logkeeper_contract::DomainId> {
+        let mut domains = self
+            .observations
+            .iter()
+            .filter(|(_, _, evidence)| evidence.db.cell == scope.cell && evidence.db.pool == scope.pool)
+            .map(|(_, _, evidence)| &evidence.genesis.domain);
+        let first = domains.next()?.clone();
+        domains.all(|domain| *domain == first).then_some(first)
+    }
+
     pub(crate) fn changed(&self) -> Arc<Notify> {
         Arc::clone(&self.changed)
     }

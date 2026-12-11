@@ -100,14 +100,20 @@ impl PoolFeed for MemoryLog {
 }
 
 impl MemoryLog {
+    /// R88 `Domain`, as `Log` and its keepers decide it: this cell's data
+    /// pool, the handle's own or one whose forwarded geneses name the
+    /// handle's storage domain (unknown: refused, fail closed).
     fn check_stream(&self, stream: &AdvanceStream) -> ReadResult<()> {
-        if self.cell != stream.scope.cell
-            || self.pool != stream.scope.pool
-            || stream.scope.pool.is_reserved()
-        {
+        if self.cell != stream.scope.cell || stream.scope.pool.is_reserved() {
             return Err(Refusal::NotInScope);
         }
-        Ok(())
+        if self.pool == stream.scope.pool
+            || self.lock().advances.pool_domain(&stream.scope).as_ref() == Some(&self.domain)
+        {
+            Ok(())
+        } else {
+            Err(Refusal::NotInScope)
+        }
     }
 }
 

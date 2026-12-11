@@ -505,14 +505,26 @@ impl MemoryKeepers {
         })
     }
 
+    /// R88 `Domain`, as a keeper owner decides it: this cell's data pool,
+    /// read by its own pool, or by another data pool of the cell whose
+    /// certificate names the stream pool's domain, which the owner knows
+    /// only from geneses forwarded into the pool's feed (fail closed before).
     fn admits_advance(&self, caller: &Caller, stream: &AdvanceStream) -> bool {
-        caller.scope == stream.scope
-            && !stream.scope.pool.is_reserved()
-            && self
-                .0
-                .cell
-                .as_ref()
-                .is_none_or(|cell| *cell == stream.scope.cell)
+        if stream.scope.pool.is_reserved()
+            || caller.scope.cell != stream.scope.cell
+            || !self.0.cell.as_ref().is_none_or(|cell| *cell == stream.scope.cell)
+        {
+            return false;
+        }
+        if caller.scope == stream.scope {
+            return true;
+        }
+        match &caller.domain {
+            Some(domain) if !caller.scope.pool.is_reserved() => {
+                self.0.advances.lock().pool_domain(&stream.scope).as_ref() == Some(domain)
+            }
+            _ => false,
+        }
     }
 }
 

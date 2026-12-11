@@ -10,8 +10,9 @@ use std::{
 };
 
 use logkeeper_contract::{
-    CellId, D_SEG, DbRef, Digest32, FenceCertificate, KeeperId, KeyDigest, Lsn, MAX_SEGMENT_RECORDS,
-    Member, NodeId, PoolId, ReadResult, Refusal, RootFetch, SegmentId, SegmentRef, SignedFenced,
+    CellId, D_SEG, DbRef, Digest32, DomainId, EndCause, FenceCertificate, Head, KeeperId, KeyDigest,
+    Lsn, MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, ReadResult, Refusal, RootFetch, SegmentId,
+    SegmentRef, SignedFenced,
 };
 
 use crate::{MemorySegmentKeys, TestIdentities};
@@ -36,6 +37,8 @@ pub struct MemoryLog {
     key: KeyDigest,
     node: NodeId,
     cell: CellId,
+    /// The storage domain this handle's certificate names (R88).
+    domain: DomainId,
     pool: PoolId,
     owned: Arc<Mutex<HashSet<SegmentId>>>,
     /// Every segment this handle installed as writer (kept after it is sealed).
@@ -67,6 +70,7 @@ impl MemoryLog {
         }))
     }
 
+    /// A handle in the fixtures' storage domain ([`crate::TEST_DOMAIN`]).
     pub fn handle(
         world: &Arc<Mutex<MemoryLogWorld>>,
         key: KeyDigest,
@@ -75,11 +79,26 @@ impl MemoryLog {
         pool: PoolId,
         roots: Arc<dyn RootFetch>,
     ) -> Self {
+        Self::handle_in(world, key, node, cell, crate::test_domain(), pool, roots)
+    }
+
+    /// A handle whose certificate names storage domain `domain` (R88). The
+    /// geneses it creates name it; another domain is out of its scope.
+    pub fn handle_in(
+        world: &Arc<Mutex<MemoryLogWorld>>,
+        key: KeyDigest,
+        node: NodeId,
+        cell: CellId,
+        domain: DomainId,
+        pool: PoolId,
+        roots: Arc<dyn RootFetch>,
+    ) -> Self {
         Self {
             world: world.clone(),
             key,
             node,
             cell,
+            domain,
             pool,
             owned: Arc::default(),
             authored: Arc::default(),
@@ -97,14 +116,84 @@ impl MemoryLog {
         }
     }
 
-    /// R88 `Domain`: reads, fences and drops act on any data pool of this
-    /// cell. The reference world is one storage domain (`TEST_DOMAIN`): every
-    /// genesis it creates names it.
-    fn scoped_domain(&self, db: &DbRef) -> ReadResult<()> {
+    /// Any data pool of this cell, before the domain is known (as
+    /// `Log`'s `scoped_cell`).
+    fn scoped_cell(&self, db: &DbRef) -> ReadResult<()> {
         if db.cell == self.cell && !db.pool.is_reserved() {
             Ok(())
         } else {
             Err(Refusal::NotInScope)
+        }
+    }
+
+    /// R88 `Domain`: reads, fences and drops act on any data pool of this
+    /// cell whose segment names this handle's storage domain.
+    fn scoped_domain(&self, db: &DbRef, domain: &DomainId) -> ReadResult<()> {
+        self.scoped_cell(db)?;
+        if *domain == self.domain {
+            Ok(())
+        } else {
+            Err(Refusal::NotInScope)
+        }
+    }
+
+    /// [`Self::scoped_domain`] for a segment, by its own genesis.
+    fn scoped_segment(&self, segment: &SegmentRef) -> ReadResult<()> {
+        self.scoped_domain(segment.db(), &segment.genesis.domain)
+    }
+
+    /// A head of another pool is readable only within this handle's domain
+    /// (as `Log`'s `scoped_head`): refused when it names a segment of
+    /// another domain.
+    fn scoped_head(&self, db: &DbRef, head: &Head) -> ReadResult<()> {
+        if db.pool == self.pool {
+            return Ok(());
+        }
+        match head_domain(head) {
+            Some(domain) if *domain != self.domain => Err(Refusal::NotInScope),
+            _ => Ok(()),
+        }
+    }
+
+    /// R88 foreign endings (as `Log`'s `foreign_ending`): a handle may seal
+    /// a head of another pool of its cell only to end it by a live move, a
+    /// terminal seal or a declared loss.
+    fn foreign_ending(&self, db: &DbRef, next: &logkeeper_contract::Next) -> ReadResult<()> {
+        use logkeeper_contract::{Ending, Next};
+        self.scoped_cell(db)?;
+        match next {
+            Next::End(Ending::Moved { checkpoint: None, .. })
+            | Next::End(Ending::Terminal { .. })
+            | Next::End(Ending::Lost { .. }) => Ok(()),
+            _ => Err(Refusal::NotInScope),
+        }
+    }
+
+    /// A foreign head may be ended only when it names this handle's domain
+    /// (fail closed: a head naming no segment is out of scope).
+    fn scoped_foreign_head(&self, head: &Head) -> ReadResult<()> {
+        match head_domain(head) {
+            Some(domain) if *domain == self.domain => Ok(()),
+            _ => Err(Refusal::NotInScope),
+        }
+    }
+
+    /// R88 live move rules, for every sealer (as `Log`'s `live_move`): a
+    /// `Moved` without a checkpoint from `Hot` goes only to `(this handle's
+    /// pool, the same database)` and never to the head's own pool; from a
+    /// foreign non-hot head it is out of scope.
+    fn live_move(&self, db: &DbRef, head: &Head, next: &logkeeper_contract::Next) -> ReadResult<()> {
+        use logkeeper_contract::{Ending, Next};
+        let Next::End(Ending::Moved { to, checkpoint: None }) = next else {
+            return Ok(());
+        };
+        match head {
+            Head::Hot { .. } if to.0 != self.pool || to.0 == db.pool || to.1 != db.db => {
+                Err(Refusal::InvalidBasis)
+            }
+            Head::Hot { .. } => Ok(()),
+            _ if db.pool != self.pool => Err(Refusal::NotInScope),
+            _ => Ok(()),
         }
     }
 
@@ -169,6 +258,16 @@ impl MemoryLog {
                 .collect::<ReadResult<_>>()?,
         };
         Ok((end, segment.last_masking(end), chain, certificate))
+    }
+}
+
+/// The storage domain a head names, if it names a segment (R88).
+fn head_domain(head: &Head) -> Option<&DomainId> {
+    match head {
+        Head::Hot { genesis, .. } => Some(&genesis.domain),
+        Head::End { cause: EndCause::Terminal { last: Some(last), .. }, .. }
+        | Head::End { cause: EndCause::Moved { last: Some(last), .. }, .. } => Some(&last.domain),
+        _ => head.checkpoint().map(|checkpoint| &checkpoint.genesis().domain),
     }
 }
 

@@ -22,7 +22,14 @@ pub trait LogHarness {
     }
     /// Node `n`'s handle over `roots`, fixed for the handle's life.
     fn node_with(&self, n: u8, roots: Arc<dyn RootFetch>) -> Self::Log;
+    /// Node `n`'s handle in data pool `pool` of the same cell and storage
+    /// domain (R88), with no root store.
+    fn node_in(&self, n: u8, pool: logkeeper_contract::PoolId) -> Self::Log;
+    /// A handle in another data pool of the cell (same storage domain).
     fn outsider(&self) -> Self::Log;
+    /// A handle in another data pool of the cell and another storage domain
+    /// (R88: out of scope for every verb).
+    fn stranger(&self) -> Self::Log;
     fn db(&self, n: u128) -> DbRef;
     fn quiet(&self) -> Duration;
     fn key(&self, n: u8) -> [u8; 32];

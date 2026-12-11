@@ -304,3 +304,10 @@ async fn heads_and_feeds_of_another_pool_are_read_within_the_domain() {
     assert_eq!(stranger.feed(&db, Lsn(1), 16).await, Err(Refusal::NotInScope));
     assert_eq!(stranger.read(&hot(&head), Lsn(1), 16).await.map(|p| p.records.len()), Err(Refusal::NotInScope));
 }
+
+/// The R88 conformance cases (`run_live_move`), which the reference
+/// `MemoryLog` runs too: a planned live move and foreign endings by domain.
+#[tokio::test(start_paused = true)]
+async fn the_live_move_conforms() {
+    logkeeper_testkit::conformance::run_live_move(&World::new(QUIET)).await;
+}

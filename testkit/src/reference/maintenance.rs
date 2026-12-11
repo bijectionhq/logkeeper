@@ -13,7 +13,7 @@ impl MemoryLog {
     /// is idempotent and answers the same `E`.
     fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>> {
         Box::pin(async move {
-            self.scoped_domain(segment.db())?;
+            self.scoped_segment(segment)?;
             let mut world = self.lock();
             world.check_split_open(segment.db())?;
             match self.fence_locked(&mut world, segment.id) {
@@ -65,7 +65,7 @@ impl MemoryLog {
         coverage: &'a Checkpoint,
     ) -> BoxFuture<'a, WriteResult<()>> {
         Box::pin(async move {
-            self.scoped_domain(segment.db())?;
+            self.scoped_segment(segment)?;
             let (verifier, segment_keys) = {
                 let w = self.lock();
                 (w.identities.clone(), w.segment_keys.clone())

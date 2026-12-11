@@ -215,6 +215,25 @@ impl<L: Heads> Heads for FaultLog<L> {
     }
 }
 
+impl<L: crate::TakeOver> crate::TakeOver for FaultLog<L> {
+    /// A queued [`LogCall::Seal`] fault fails the take-over once (it ends
+    /// the source head by a seal); its writer is wrapped as `seal`'s.
+    fn take_over<'a>(
+        &'a self,
+        source: &'a DbRef,
+        expected: HeadVersion,
+    ) -> BoxFuture<'a, WriteResult<Sealed>> {
+        let fault = self.faults.take(LogCall::Seal);
+        Box::pin(async move {
+            if let Some(error) = fault {
+                return Err(error);
+            }
+            let sealed = self.inner.take_over(source, expected).await?;
+            Ok(wrap_sealed(sealed, &self.faults))
+        })
+    }
+}
+
 fn wrap_sealed(sealed: Sealed, faults: &Arc<Faults>) -> Sealed {
     match sealed {
         Sealed::Hot { head, writer } => Sealed::Hot {
