@@ -114,6 +114,9 @@ durable checkpoint or birth basis. See [seal transitions](endgame/SPEC.md#4-head
 
 ## Metrics and alerts
 
+`logkeeper_forwarding_failures_total` counts unsuccessful forwarding work by lane.
+`logkeeper_keeper_lease_failures_total` counts failed lease renewals by refusal.
+
 The keeper exports `logkeeper_up`, `logkeeper_segments_live`,
 `logkeeper_witness_ahead_seconds` and `logkeeper_witness_stuck`. Follow the
 [monitoring guide](../deploy/README.md#monitor) to scrape them and use the

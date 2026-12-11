@@ -414,6 +414,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     let membership = [SLOW, OTHER, FOREIGN, OTHER];
     let forwarder = Arc::new(AdvanceForwarder::new(
         store.clone(),
+        Default::default(),
         gate.clone(),
         stream.clone(),
         1,
@@ -466,6 +467,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     );
     let active = AdvanceForwarder::new(
         store.clone(),
+        Default::default(),
         gate.clone(),
         stream.clone(),
         1,
@@ -548,7 +550,8 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     );
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
-    let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
+    let routes =
+        crate::forwarding::start(store.clone(), Default::default(), stop.clone(), &mut tasks);
     routes.publish(crate::forwarding::RoutingUpdate {
         scope: stream.scope.clone(),
         epoch: 1,
@@ -1153,7 +1156,8 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
             )
             .unwrap();
         endpoints.write().unwrap().insert(keeper, store.clone());
-        let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
+        let routes =
+            crate::forwarding::start(store.clone(), Default::default(), stop.clone(), &mut tasks);
         sources.push((
             store,
             routes,
@@ -1270,7 +1274,7 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
         SegReply::Refused(SegRefusal::Busy)
     );
     endpoints.write().unwrap().insert(owner, cold.clone());
-    let routes = crate::forwarding::start(cold, stop.clone(), &mut tasks);
+    let routes = crate::forwarding::start(cold, Default::default(), stop.clone(), &mut tasks);
     routes.publish(crate::forwarding::RoutingUpdate {
         scope: scope.clone(),
         epoch: 2,
@@ -1398,7 +1402,8 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
             .unwrap();
         endpoints.write().unwrap().insert(keeper, store.clone());
         let stop = CancellationToken::new();
-        let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
+        let routes =
+            crate::forwarding::start(store.clone(), Default::default(), stop.clone(), &mut tasks);
         workers.insert(
             keeper,
             (
@@ -1798,7 +1803,7 @@ async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
     });
     let stop = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
-    let routes = crate::forwarding::start(local, stop.clone(), &mut tasks);
+    let routes = crate::forwarding::start(local, Default::default(), stop.clone(), &mut tasks);
     routes.publish(crate::forwarding::RoutingUpdate {
         scope: scope.clone(),
         epoch: 1,

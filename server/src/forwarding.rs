@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AdvanceForwarder,
+    metrics::{ForwardingLane, ForwardingMetrics},
     range_policy::{self, RangeProposal, RateWork},
 };
 
@@ -109,6 +110,7 @@ struct Drain {
 }
 
 pub(crate) struct RoutingPublisher {
+    pub(crate) metrics: Arc<ForwardingMetrics>,
     updates: mpsc::Sender<RoutingUpdate>,
     proposals: Arc<Mutex<HashMap<Scope, RangeProposal>>>,
     drains: mpsc::Sender<Drain>,
@@ -116,7 +118,11 @@ pub(crate) struct RoutingPublisher {
 
 impl RoutingPublisher {
     pub(crate) async fn publish(&self, update: RoutingUpdate) -> bool {
-        self.updates.send(update).await.is_ok()
+        let sent = self.updates.send(update).await.is_ok();
+        if !sent {
+            self.metrics.lane_failed(ForwardingLane::Dispatch);
+        }
+        sent
     }
 
     pub(crate) async fn drain(
@@ -137,6 +143,7 @@ impl RoutingPublisher {
             .await
             .is_err()
         {
+            self.metrics.lane_failed(ForwardingLane::Dispatch);
             eprintln!("logkeeper keeper: forwarding stopped before source drain submission");
         }
         receiver
@@ -151,20 +158,23 @@ impl RoutingPublisher {
 
 pub(crate) fn start(
     store: Arc<SegmentStore>,
+    metrics: Arc<ForwardingMetrics>,
     stop: CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
 ) -> RoutingPublisher {
     let (updates, receive) = mpsc::channel(BATCH);
     let proposals = Arc::new(Mutex::new(HashMap::new()));
     let proposals_read = proposals.clone();
+    let metrics_read = metrics.clone();
     let (drains, drain_requests) = mpsc::channel(BATCH);
     background.spawn(async move {
         let _ = stop
-            .run_until_cancelled(run(store, receive, proposals, drain_requests))
+            .run_until_cancelled(run(store, metrics, receive, proposals, drain_requests))
             .await;
         Ok(())
     });
     RoutingPublisher {
+        metrics: metrics_read,
         updates,
         proposals: proposals_read,
         drains,
@@ -184,6 +194,7 @@ type BoundaryWakeups = HashMap<(AdvanceStream, KeeperId), Vec<Arc<Notify>>>;
 
 async fn run(
     store: Arc<SegmentStore>,
+    metrics: Arc<ForwardingMetrics>,
     mut updates: mpsc::Receiver<RoutingUpdate>,
     proposals: Arc<Mutex<HashMap<Scope, RangeProposal>>>,
     mut drains: mpsc::Receiver<Drain>,
@@ -213,7 +224,7 @@ async fn run(
                         })
                     });
                     let previous = previous.as_ref().map(|(epoch, owners)| (*epoch, owners.as_slice()));
-                    let route = Route::start(store.clone(), update.transport.clone(), stream, update.epoch, members.clone(), previous, true, capacity.clone());
+                    let route = Route::start(store.clone(), metrics.clone(), update.transport.clone(), stream, update.epoch, members.clone(), previous, true, capacity.clone());
                     (route.stream.range.start.clone(), route)
                 }).collect();
                 let local = KeeperId(update.transport.node_id().0);
@@ -232,7 +243,7 @@ async fn run(
                     }
                     let source_marks = local_source.is_some_and(|source| source.incarnation >> 64 <= u128::from(change.view));
                     let successors: Arc<[_]> = change.successors.iter().map(|stream| {
-                        AdvanceForwarder::new(store.clone(), update.transport.clone(), stream.clone(), update.epoch, &members)
+                        AdvanceForwarder::new(store.clone(), metrics.clone(), update.transport.clone(), stream.clone(), update.epoch, &members)
                     }).collect::<Vec<_>>().into();
                     for stream in change.predecessors {
                         let previous = update.predecessor.as_ref().map(|(epoch, before)| {
@@ -240,7 +251,7 @@ async fn run(
                             (*epoch, stream.owners(&members))
                         });
                         let previous = previous.as_ref().map(|(view, owners)| (*view, owners.as_slice()));
-                        let route = Route::start(store.clone(), update.transport.clone(), stream.clone(), update.epoch,
+                        let route = Route::start(store.clone(), metrics.clone(), update.transport.clone(), stream.clone(), update.epoch,
                             members.clone(), previous, source_marks, capacity.clone());
                         if let Some(source) = local_source {
                             route.boundaries(store.clone(), update.transport.clone(), update.epoch, &members, source,
@@ -324,8 +335,10 @@ async fn run(
                     let Some(route) = route else { continue };
                     match &work {
                         OwnerCatchup::Cold { generation, .. } => {
-                            if let Some(catchup) = &route.catchup {
-                                let _ = catchup.try_send(*generation);
+                            if let Some(catchup) = &route.catchup
+                                && catchup.try_send(*generation).is_err()
+                            {
+                                metrics.lane_failed(ForwardingLane::Dispatch);
                             }
                         }
                         OwnerCatchup::Deliver { owner, generation, .. } => {

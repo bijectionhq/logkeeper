@@ -17,6 +17,7 @@ use crate::{
     config::AdvanceDirectoryConfig,
     forwarding::{DirectoryDiscovery, RoutingPublisher, RoutingUpdate},
     hints::FileObjects,
+    metrics::{ForwardingLane, ForwardingMetrics},
 };
 
 pub(crate) struct Membership {
@@ -116,14 +117,23 @@ impl Membership {
                 address: address.to_owned(),
             };
             match view
-                .renew(self.objects.as_ref(), identity, store, hint)
+                .renew(
+                    self.objects.as_ref(),
+                    identity,
+                    store,
+                    hint,
+                    &self.routing.metrics,
+                )
                 .await
             {
                 Ok(()) => {}
-                Err(error) => eprintln!(
-                    "logkeeper keeper: directory renewal failed for {}: {error:?}",
-                    view.scope.pool
-                ),
+                Err(error) => {
+                    self.routing.metrics.lease_failed(&error);
+                    eprintln!(
+                        "logkeeper keeper: directory renewal failed for {}: {error:?}",
+                        view.scope.pool
+                    );
+                }
             }
             if let Some((epoch, change)) = changes.remove(&view.scope)
                 && view.installed.is_some()
@@ -134,10 +144,13 @@ impl Membership {
                     .await
                 {
                     Ok(_) => {}
-                    Err(error) => eprintln!(
-                        "logkeeper keeper: range proposal for {}: {error:?}",
-                        view.scope.pool
-                    ),
+                    Err(error) => {
+                        self.routing.metrics.lane_failed(ForwardingLane::Range);
+                        eprintln!(
+                            "logkeeper keeper: range proposal for {}: {error:?}",
+                            view.scope.pool
+                        );
+                    }
                 }
             }
             view.publish(&self.routing, identity, store).await;
@@ -153,6 +166,7 @@ impl Membership {
             {
                 Ok(()) => {}
                 Err(error) => {
+                    self.routing.metrics.lane_failed(ForwardingLane::Source);
                     eprintln!("logkeeper keeper: drain for {}: {error:?}", view.scope.pool)
                 }
             }
@@ -317,6 +331,7 @@ impl PoolView {
         identity: &ReloadingIdentity,
         store: &SegmentStore,
         mut lease: KeeperLease,
+        metrics: &ForwardingMetrics,
     ) -> Result<(), RegisterError> {
         let update = refresh_source_view(
             &mut self.chain,
@@ -356,6 +371,7 @@ impl PoolView {
                     self.installed = Some(member);
                 }
                 Err(RegisterError::Lost) => {
+                    metrics.lease_failed(&RegisterError::Lost);
                     if self
                         .leases
                         .read(objects, identity, member)

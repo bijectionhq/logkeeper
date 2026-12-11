@@ -163,7 +163,13 @@ pub(crate) async fn probe_merge(
             return;
         }
     }
+    remote
+        .metrics
+        .lane_failed(crate::metrics::ForwardingLane::Range);
     if retries.send((view, local)).await.is_err() {
+        remote
+            .metrics
+            .lane_failed(crate::metrics::ForwardingLane::Dispatch);
         eprintln!("logkeeper keeper: forwarding stopped before range retry");
     }
 }

@@ -1,8 +1,10 @@
 //! The keeper's Prometheus exporter (section 12.3): a minimal HTTP/1.1
 //! `GET /metrics` server and the text-format helpers.
 
-use std::{fmt::Write as _, fs::File, future::Future, io, io::Read as _, net::SocketAddr,
-    path::Path, sync::Arc, time::Duration};
+use std::{
+    fmt::Write as _, fs::File, future::Future, io, io::Read as _, net::SocketAddr, path::Path,
+    sync::Arc, time::Duration,
+};
 
 use logkeeper_keeper::SegmentStore;
 use logkeeper_net::{ReloadingIdentity, Standing, Validity};
@@ -31,17 +33,96 @@ pub(crate) fn gauge(out: &mut String, name: &str, help: &str, value: u64) {
     let _ = writeln!(out, "{name} {value}");
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ForwardingLane {
+    Source,
+    Checkpoint,
+    Handoff,
+    Catchup,
+    Boundary,
+    Range,
+    Dispatch,
+}
+
+const LANES: [(ForwardingLane, &str); 7] = [
+    (ForwardingLane::Source, "source"),
+    (ForwardingLane::Checkpoint, "checkpoint"),
+    (ForwardingLane::Handoff, "handoff"),
+    (ForwardingLane::Catchup, "catchup"),
+    (ForwardingLane::Boundary, "boundary"),
+    (ForwardingLane::Range, "range"),
+    (ForwardingLane::Dispatch, "dispatch"),
+];
+
+#[derive(Default)]
+pub(crate) struct ForwardingMetrics {
+    lanes: [std::sync::atomic::AtomicU64; LANES.len()],
+    leases: [std::sync::atomic::AtomicU64; 4],
+}
+
+impl ForwardingMetrics {
+    pub(crate) fn lane_failed(&self, lane: ForwardingLane) {
+        self.lanes[lane as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn lease_failed(&self, error: &logkeeper_proto::RegisterError) {
+        use logkeeper_proto::RegisterError;
+        let index = match error {
+            RegisterError::Busy => 0,
+            RegisterError::Lost => 1,
+            RegisterError::Ambiguous => 2,
+            RegisterError::Failed(_) => 3,
+        };
+        self.leases[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn render(&self, out: &mut String) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let name = "logkeeper_forwarding_failures_total";
+        family(
+            out,
+            name,
+            "counter",
+            "Unsuccessful forwarding work by lane.",
+        );
+        for (lane, label) in LANES {
+            let count = self.lanes[lane as usize].load(Relaxed);
+            let _ = writeln!(out, "{name}{{lane=\"{label}\"}} {count}");
+        }
+        let name = "logkeeper_keeper_lease_failures_total";
+        family(
+            out,
+            name,
+            "counter",
+            "Unsuccessful directory lease renewals by refusal.",
+        );
+        for (label, count) in ["busy", "lost", "ambiguous", "failed"]
+            .into_iter()
+            .zip(&self.leases)
+        {
+            let _ = writeln!(out, "{name}{{reason=\"{label}\"}} {}", count.load(Relaxed));
+        }
+    }
+}
+
 pub(super) struct MetricsListener {
     socket: TcpListener,
     token: Option<Arc<[u8]>>,
 }
 
-pub(super) async fn bind(address: Option<SocketAddr>, token_file: Option<&Path>) -> io::Result<Option<MetricsListener>> {
-    let Some(address) = address else { return Ok(None); };
+pub(super) async fn bind(
+    address: Option<SocketAddr>,
+    token_file: Option<&Path>,
+) -> io::Result<Option<MetricsListener>> {
+    let Some(address) = address else {
+        return Ok(None);
+    };
     let token = token_file.map(load_token).transpose()?;
     if !address.ip().is_loopback() && token.is_none() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            "metrics_listen requires a loopback address or metrics_bearer_token_file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "metrics_listen requires a loopback address or metrics_bearer_token_file",
+        ));
     }
     let socket = TcpListener::bind(address).await?;
     Ok(Some(MetricsListener { socket, token }))
@@ -49,19 +130,31 @@ pub(super) async fn bind(address: Option<SocketAddr>, token_file: Option<&Path>)
 
 fn load_token(path: &Path) -> io::Result<Arc<[u8]>> {
     let mut bytes = Vec::new();
-    File::open(path)?.take(MAX_TOKEN_BYTES as u64 + 3).read_to_end(&mut bytes)?;
-    let token = bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n")).unwrap_or(&bytes);
+    File::open(path)?
+        .take(MAX_TOKEN_BYTES as u64 + 3)
+        .read_to_end(&mut bytes)?;
+    let token = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(&bytes);
     if token.len() > MAX_TOKEN_BYTES || !valid_bearer(token) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData,
-            "metrics_bearer_token_file must contain one nonempty bearer token of at most 4096 bytes"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "metrics_bearer_token_file must contain one nonempty bearer token of at most 4096 bytes",
+        ));
     }
     Ok(Arc::from(token))
 }
 
 fn valid_bearer(token: &[u8]) -> bool {
-    let padding = token.iter().position(|&byte| byte == b'=').unwrap_or(token.len());
+    let padding = token
+        .iter()
+        .position(|&byte| byte == b'=')
+        .unwrap_or(token.len());
     padding > 0
-        && token[..padding].iter().all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(byte))
+        && token[..padding]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(byte))
         && token[padding..].iter().all(|&byte| byte == b'=')
 }
 
@@ -96,11 +189,16 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = String>,
 {
-    let request = timeout(READ_TIMEOUT, read_headers(&mut socket)).await
+    let request = timeout(READ_TIMEOUT, read_headers(&mut socket))
+        .await
         .map_err(|_| io::ErrorKind::TimedOut)??;
     if let Some(request) = request {
-        timeout(RESPONSE_TIMEOUT, respond(&mut socket, &request, token, render)).await
-            .map_err(|_| io::ErrorKind::TimedOut)??;
+        timeout(
+            RESPONSE_TIMEOUT,
+            respond(&mut socket, &request, token, render),
+        )
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
     }
     Ok(())
 }
@@ -115,7 +213,10 @@ async fn read_headers(socket: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
         }
         let scan_from = headers.len().saturating_sub(3);
         headers.extend_from_slice(&chunk[..read]);
-        if let Some(end) = headers[scan_from..].windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+        if let Some(end) = headers[scan_from..]
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+        {
             let end = scan_from + end;
             if end + 4 > HTTP_REQUEST_BYTES {
                 return Ok(None);
@@ -129,12 +230,19 @@ async fn read_headers(socket: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-async fn respond<F, Fut>(socket: &mut TcpStream, request: &[u8], token: Option<&[u8]>, render: F) -> io::Result<()>
+async fn respond<F, Fut>(
+    socket: &mut TcpStream,
+    request: &[u8],
+    token: Option<&[u8]>,
+    render: F,
+) -> io::Result<()>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = String>,
 {
-    let mut headers = std::str::from_utf8(request).unwrap_or_default().split("\r\n");
+    let mut headers = std::str::from_utf8(request)
+        .unwrap_or_default()
+        .split("\r\n");
     let mut parts = headers.next().unwrap_or_default().split(' ');
     let (method, target, version) = (parts.next(), parts.next(), parts.next());
     let valid = matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) && parts.next().is_none();
@@ -143,7 +251,11 @@ where
             if token.is_none_or(|token| authorized(headers, token)) {
                 ("200 OK", render().await.into_bytes(), "")
             } else {
-                ("401 Unauthorized", b"unauthorized\n".to_vec(), "WWW-Authenticate: Bearer\r\n")
+                (
+                    "401 Unauthorized",
+                    b"unauthorized\n".to_vec(),
+                    "WWW-Authenticate: Bearer\r\n",
+                )
             }
         }
         (Some(_), Some(_), true) => ("404 Not Found", b"not found\n".to_vec(), ""),
@@ -164,13 +276,21 @@ where
 fn authorized<'a>(headers: impl Iterator<Item = &'a str>, token: &[u8]) -> bool {
     let mut authenticated = false;
     for line in headers {
-        let Some((name, value)) = line.split_once(':') else { return false; };
-        if !name.eq_ignore_ascii_case("authorization") { continue; }
-        if authenticated { return false; }
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        if !name.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        if authenticated {
+            return false;
+        }
         let Some((scheme, credentials)) = value.trim_matches([' ', '\t']).split_once(' ') else {
             return false;
         };
-        if !scheme.eq_ignore_ascii_case("bearer") || !bool::from(token.ct_eq(credentials.trim_start_matches(' ').as_bytes())) {
+        if !scheme.eq_ignore_ascii_case("bearer")
+            || !bool::from(token.ct_eq(credentials.trim_start_matches(' ').as_bytes()))
+        {
             return false;
         }
         authenticated = true;
@@ -182,6 +302,7 @@ pub(super) fn start_metrics(
     listener: Option<MetricsListener>,
     segments: &Arc<SegmentStore>,
     identity: &Arc<ReloadingIdentity>,
+    forwarding: Arc<ForwardingMetrics>,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
 ) {
@@ -193,8 +314,10 @@ pub(super) fn start_metrics(
             serve(listener, stop, move || {
                 let segments = Arc::clone(&segments);
                 let identity = Arc::clone(&identity);
+                let forwarding = forwarding.clone();
                 async move {
                     let mut out = render_metrics(&segments);
+                    forwarding.render(&mut out);
                     let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
                     render_certificate(&mut out, identity.validity(), now_ms);
                     out
@@ -271,13 +394,16 @@ mod metrics_tests {
         atomic::{AtomicI64, Ordering},
     };
 
-    use logkeeper_contract::{Caller, CellId, KeeperId, PoolId};
     use logkeeper_contract::Zone;
+    use logkeeper_contract::{Caller, CellId, KeeperId, PoolId};
     use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings, WallClock};
     use logkeeper_proto::{SegReply, SegRequest};
 
     use super::{bind, render_metrics, serve};
-    use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
@@ -288,16 +414,37 @@ mod metrics_tests {
         let dir = tempfile::tempdir().unwrap();
         let token_file = dir.path().join("token");
         std::fs::write(&token_file, b"example.token\n").unwrap();
-        let listener = bind(Some("127.0.0.1:0".parse().unwrap()), Some(&token_file)).await.unwrap().unwrap();
+        let listener = bind(Some("127.0.0.1:0".parse().unwrap()), Some(&token_file))
+            .await
+            .unwrap()
+            .unwrap();
         let address = listener.socket.local_addr().unwrap();
         let stop = CancellationToken::new();
-        let task = tokio::spawn(serve(listener, stop.clone(), || async { "sample 1\n".to_owned() }));
+        let task = tokio::spawn(serve(listener, stop.clone(), || async {
+            "sample 1\n".to_owned()
+        }));
         for (request, status, has_sample) in [
             ("GET /metrics HTTP/1.1\r\n\r\n", "401 Unauthorized", false),
-            ("HEAD /metrics HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n", "401 Unauthorized", false),
-            ("GET /metrics HTTP/1.1\r\nauthorization: bearer example.token\r\n\r\n", "200 OK", true),
-            ("HEAD /metrics HTTP/1.1\r\nAuthorization: Bearer example.token\r\n\r\n", "200 OK", false),
-            ("GET /metrics HTTP/1.1\r\nAuthorization: Bearer example.token\r\nAuthorization: Bearer example.token\r\n\r\n", "401 Unauthorized", false),
+            (
+                "HEAD /metrics HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n",
+                "401 Unauthorized",
+                false,
+            ),
+            (
+                "GET /metrics HTTP/1.1\r\nauthorization: bearer example.token\r\n\r\n",
+                "200 OK",
+                true,
+            ),
+            (
+                "HEAD /metrics HTTP/1.1\r\nAuthorization: Bearer example.token\r\n\r\n",
+                "200 OK",
+                false,
+            ),
+            (
+                "GET /metrics HTTP/1.1\r\nAuthorization: Bearer example.token\r\nAuthorization: Bearer example.token\r\n\r\n",
+                "401 Unauthorized",
+                false,
+            ),
         ] {
             let mut socket = TcpStream::connect(address).await.unwrap();
             socket.write_all(request.as_bytes()).await.unwrap();
@@ -305,7 +452,10 @@ mod metrics_tests {
             socket.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with(&format!("HTTP/1.1 {status}\r\n")));
             assert_eq!(response.ends_with("sample 1\n"), has_sample);
-            assert_eq!(response.contains("WWW-Authenticate: Bearer"), status.starts_with("401"));
+            assert_eq!(
+                response.contains("WWW-Authenticate: Bearer"),
+                status.starts_with("401")
+            );
         }
         stop.cancel();
         task.await.unwrap();
@@ -321,7 +471,12 @@ mod metrics_tests {
         let ids = Arc::new(logkeeper_testkit::TestIdentities::new());
         let cell = CellId::new("c1").unwrap();
         let settings = StoreSettings::new(
-            KeeperIdentity::signed(Zone::new("a").unwrap(), Some(cell.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
+            KeeperIdentity::signed(
+                Zone::new("a").unwrap(),
+                Some(cell.clone()),
+                Arc::new(ids.issue(KeeperId(1))),
+                ids.clone(),
+            ),
             1_000,
         );
         let signed = 1_800_000_000_000_000;
@@ -410,7 +565,10 @@ mod metrics_tests {
         use super::render_certificate;
 
         const DAY: u64 = 86_400_000;
-        let validity = Validity { not_before_ms: 100 * DAY, not_after_ms: 107 * DAY };
+        let validity = Validity {
+            not_before_ms: 100 * DAY,
+            not_after_ms: 107 * DAY,
+        };
         let render = |now_ms| {
             let mut out = String::new();
             render_certificate(&mut out, validity, now_ms);
@@ -424,8 +582,14 @@ mod metrics_tests {
 
         // A day in: valid, six days left of seven.
         let text = render(101 * DAY);
-        assert_eq!(value(&text, "logkeeper_certificate_remaining_seconds"), (6 * DAY / 1000).to_string());
-        assert_eq!(value(&text, "logkeeper_certificate_lifetime_seconds"), (7 * DAY / 1000).to_string());
+        assert_eq!(
+            value(&text, "logkeeper_certificate_remaining_seconds"),
+            (6 * DAY / 1000).to_string()
+        );
+        assert_eq!(
+            value(&text, "logkeeper_certificate_lifetime_seconds"),
+            (7 * DAY / 1000).to_string()
+        );
         assert_eq!(value(&text, "logkeeper_certificate_expiring"), "0");
         assert_eq!(value(&text, "logkeeper_certificate_invalid"), "0");
 

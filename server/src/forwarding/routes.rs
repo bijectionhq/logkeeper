@@ -15,7 +15,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{BoundaryWakeups, CATCHUP_INTERVAL, CONCURRENT, HANDOFF_GRACE, MAX_RETRY, RETRY, TURN};
-use crate::{AdvanceDelivery, AdvanceForwarder};
+use crate::{
+    AdvanceDelivery, AdvanceForwarder,
+    metrics::{ForwardingLane, ForwardingMetrics},
+};
 
 pub(super) struct Route {
     pub(super) stream: AdvanceStream,
@@ -50,6 +53,7 @@ async fn backoff(delay: &mut Duration) {
 impl Route {
     pub(super) fn start(
         store: Arc<SegmentStore>,
+        metrics: Arc<ForwardingMetrics>,
         transport: Arc<dyn Transport>,
         stream: AdvanceStream,
         view: u64,
@@ -62,6 +66,7 @@ impl Route {
         let local = KeeperId(transport.node_id().0);
         let forwarder = Arc::new(AdvanceForwarder::new(
             store.clone(),
+            metrics,
             transport,
             stream.clone(),
             view,
@@ -209,6 +214,7 @@ impl Route {
         }
         let predecessor = Arc::new(AdvanceForwarder::new(
             store,
+            self.forwarder.metrics.clone(),
             transport,
             self.stream.clone(),
             view,
@@ -323,6 +329,7 @@ async fn catchup_lane(
                             )
                             .await
                             {
+                                forwarder.metrics.lane_failed(ForwardingLane::Catchup);
                                 eprintln!(
                                     "logkeeper keeper: catch-up request at {member:?}: {failure:?}"
                                 );
@@ -392,6 +399,7 @@ async fn try_deliver_cut(
             Ok(Ok(AdvanceDelivery::WatermarkDelivered)) => return true,
             Ok(Ok(_)) => continue,
             error => {
+                forwarder.metrics.lane_failed(ForwardingLane::Source);
                 eprintln!("logkeeper keeper: source cut delivery at {owner:?}: {error:?}");
                 return false;
             }
@@ -414,11 +422,16 @@ async fn source_lane(
         loop {
             let store = store.clone();
             let scope = scope.clone();
-            if let Ok(Ok(cut)) =
-                tokio::task::spawn_blocking(move || store.sample_source_cut(&scope)).await
-                && try_deliver_cut(forwarder, owner, &cut, capacity).await
-            {
-                break;
+            match tokio::task::spawn_blocking(move || store.sample_source_cut(&scope)).await {
+                Ok(Ok(cut)) => {
+                    if try_deliver_cut(forwarder, owner, &cut, capacity).await {
+                        break;
+                    }
+                }
+                failed => {
+                    forwarder.metrics.lane_failed(ForwardingLane::Source);
+                    eprintln!("logkeeper keeper: source cut sampling at {owner:?}: {failed:?}");
+                }
             }
             // A view change can reach this source before the owner. Refresh
             // the promise after a failed delivery even without any new WAL.
@@ -453,6 +466,7 @@ async fn forward_boundary(
         {
             break marker;
         }
+        successor.metrics.lane_failed(ForwardingLane::Boundary);
         backoff(&mut delay).await;
     };
     let mut delay = RETRY;
@@ -467,6 +481,7 @@ async fn forward_boundary(
         if matches!(result, Ok(Ok(()))) {
             return;
         }
+        successor.metrics.lane_failed(ForwardingLane::Boundary);
         backoff(&mut delay).await;
     }
 }
@@ -491,6 +506,7 @@ async fn finish_range(
                     found = Some(cursor);
                     break;
                 }
+                successor.metrics.lane_failed(ForwardingLane::Range);
             }
             if let Some(cursor) = found {
                 break cursor;
@@ -509,6 +525,7 @@ async fn finish_range(
         if matches!(result, Ok(Ok(()))) {
             return;
         }
+        predecessor.metrics.lane_failed(ForwardingLane::Range);
         backoff(&mut delay).await;
     }
 }
@@ -540,6 +557,7 @@ async fn checkpoint_lane(
                 }
                 Ok(Ok(None)) => break,
                 result => {
+                    forwarder.metrics.lane_failed(ForwardingLane::Checkpoint);
                     if delay == RETRY {
                         eprintln!("logkeeper keeper: checkpoint delivery at {owner:?}: {result:?}");
                     }
@@ -579,6 +597,10 @@ async fn handoff_lane(
             }
             Ok(Ok(None)) => return,
             result => {
+                forwarder.metrics.lane_failed(ForwardingLane::Handoff);
+                if delay == RETRY {
+                    eprintln!("logkeeper keeper: checkpoint hand-off at {owner:?}: {result:?}");
+                }
                 if matches!(result, Ok(Err(OwnerReadError::Busy))) {
                     after = None;
                 }

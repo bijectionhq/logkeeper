@@ -56,9 +56,15 @@ impl Config {
         start_owner_maintenance(&segments, &stop, &mut background);
         start_hold_release(&segments, &stop, &mut background);
         start_drain_signal(&segments, &stop, &mut background)?;
+        let forwarding_metrics = Arc::new(metrics::ForwardingMetrics::default());
         let membership = match self.advance_directory.clone() {
             Some(config) if self.hints.is_some() => {
-                let publisher = forwarding::start(segments.clone(), stop.clone(), &mut background);
+                let publisher = forwarding::start(
+                    segments.clone(),
+                    forwarding_metrics.clone(),
+                    stop.clone(),
+                    &mut background,
+                );
                 Some(
                     Membership::open(config, &cell, keeper, Arc::clone(&reloading), publisher)
                         .await?,
@@ -77,7 +83,14 @@ impl Config {
             &mut background,
         )
         .await?;
-        metrics::start_metrics(metrics, &segments, &reloading, &stop, &mut background);
+        metrics::start_metrics(
+            metrics,
+            &segments,
+            &reloading,
+            forwarding_metrics,
+            &stop,
+            &mut background,
+        );
 
         let service = Arc::new(KeeperService(segments)) as Arc<dyn SegmentService>;
         accept_connections(

@@ -152,7 +152,10 @@ async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
                         caller.clone(), Arc::clone(&service), budget.clone(), Arc::clone(&held),
                         expired.clone(),
                     )),
-                    Err(reason) => response.send_reset(reason),
+                    Err(reason) => {
+                        eprintln!("logkeeper keeper: rejected stream: {reason:?}");
+                        response.send_reset(reason);
+                    }
                 }
                 idle.as_mut().reset(Instant::now() + idle_timeout);
             }
@@ -259,7 +262,10 @@ async fn serve_stream(
             Ok::<_, Reason>(Decided::Reply(charged(&reply, &charge)?))
         })
         .await
-        .map_err(|_| Reason::INTERNAL_ERROR)??;
+        .map_err(|error| {
+            eprintln!("logkeeper keeper: store decision task failed: {error}");
+            Reason::INTERNAL_ERROR
+        })??;
         let reply = match decided {
             Decided::Reply(reply) => reply,
             Decided::Held(request) => {
@@ -285,8 +291,16 @@ async fn serve_stream(
     };
     match timeout(STREAM_TIMEOUT, exchange).await {
         Ok(Ok(())) => {}
-        Ok(Err(reason)) => response.send_reset(reason),
-        Err(_) => response.send_reset(Reason::CANCEL),
+        Ok(Err(reason)) => {
+            if reason != Reason::CANCEL && reason != Reason::INTERNAL_ERROR {
+                eprintln!("logkeeper keeper: stream reset: {reason:?}");
+            }
+            response.send_reset(reason);
+        }
+        Err(_) => {
+            eprintln!("logkeeper keeper: stream deadline elapsed");
+            response.send_reset(Reason::CANCEL);
+        }
     }
 }
 

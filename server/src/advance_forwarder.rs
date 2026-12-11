@@ -19,6 +19,7 @@ pub(crate) enum AdvanceDelivery {
 /// The transport uses the source keeper certificate. Each owner has an
 /// independent turn, so one unavailable replica cannot hold the others.
 pub(crate) struct AdvanceForwarder {
+    pub(crate) metrics: Arc<crate::metrics::ForwardingMetrics>,
     store: Arc<SegmentStore>,
     transport: Arc<dyn Transport>,
     stream: AdvanceStream,
@@ -29,6 +30,7 @@ pub(crate) struct AdvanceForwarder {
 impl AdvanceForwarder {
     pub fn new(
         store: Arc<SegmentStore>,
+        metrics: Arc<crate::metrics::ForwardingMetrics>,
         transport: Arc<dyn Transport>,
         stream: AdvanceStream,
         view: u64,
@@ -37,6 +39,7 @@ impl AdvanceForwarder {
         let owners = stream.owners(membership);
         Self {
             store,
+            metrics,
             transport,
             stream,
             view,
