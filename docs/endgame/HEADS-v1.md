@@ -1,5 +1,9 @@
 # HEADS-v1: writer-signed heads where equivocation is evident
 
+> Historical design record. The current specification covers [batch evidence](SPEC.md#10-heads-v1-built-unverified).
+> The [contract](CONTRACT.md) defines the active API and encodings.
+
+
 Status: requested by RTDB's storage session (RTDB `90013ed2c6`, `71d54bd520` already code against it) for
 Bijection's rollback-trust feature; approved by the design partner 2026-12-04 with the binding conditions in H2, H6 and
 H7, and RTDB's three later asks (H1 `previous_last`, H8, H9). **Built (unverified)**: spec `a264baff`, `f1e094c0`;

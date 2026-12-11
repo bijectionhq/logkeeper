@@ -1,6 +1,6 @@
 //! One signing operation (`IDEAL.md` §0.3 item 2): every signature takes a
 //! closed [`SignKind`] enum, and each kind maps to one domain-separated
-//! context string `"logkeeper/<kind>/v<n>\0"` (`v2` for `Batch` since HEADS-v1, `v1` for the rest).
+//! context string `"logkeeper/<kind>/v<n>\0"` defined by [`SignKind::context`].
 //!
 //! Two keys exist:
 //! - the segment writer key ([`Signer`], Ed25519), for [`SignKind::Batch`] and

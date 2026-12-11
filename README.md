@@ -48,8 +48,8 @@ owns the formats and protocol identifiers.
 ## Workspace crates
 
 - `logkeeper-contract` ([contract/](contract/README.md)) — the consumer
-  contract (`logkeeper_contract`), with role traits `Heads`, `Reads`,
-  `Writer`, `Maintenance` and `Clock`, plus `Head`, `SegmentGenesis`,
+  contract (`logkeeper_contract`), with role traits `Heads`, `HeadReads`,
+  `SegmentReads`, `Writer`, `Maintenance`, `Clock` and `PoolFeed`, plus `Head`, `SegmentGenesis`,
   `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys` and
   payload sealing and opening.
 - `keyhome` ([keyhome/](keyhome/README.md)) — dual-bucket key home for

@@ -1,8 +1,7 @@
 # The Logkeeper ↔ RTDB Contract
 
 The [specification](SPEC.md) states the storage laws and guarantees.
-There is no backward compatibility with earlier revisions: all format numbers
-and wire tags are bumped and older encodings are refused.
+Decoders require the active formats in [§8](#8-format--wire-versions-hard-cutover).
 
 - **Contract crate:** `logkeeper-contract` (every item at the root: `logkeeper_contract::X`)
 - **Key home crate:** `keyhome` (`keyhome::SegmentKeys`, lineage keys, keyrings, custody groups)
@@ -35,8 +34,7 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
    or `DurablePoint::Fork { parent, cap }` for a fork child). Declared loss is
    never refused for being unrooted.
 
-TERM-v1 and API-v1 (2026-12-04, [API-v1.md](API-v1.md); built, unverified) add,
-with the design partner's conditions:
+The terminal and write-outcome rules apply to every implementation.
 
 - **Terminal seal.** `Ending::Terminal { expected_end, memo }` ends a head for
   good at exactly `expected_end` (`EndMismatch { actual }` otherwise). The memo
@@ -356,14 +354,17 @@ pub enum RootBasis {
 
 ## 5. Operations (role traits, API-v1)
 
-The interface is five object-safe traits (API-v1 §2.2; `logkeeper::Log` and `logkeeper_testkit::MemoryLog`
-implement `Heads`, `HeadReads`, `SegmentReads`, `Maintenance` and `Clock`; `seal(Next::Hot)` returns their `Writer`). The root
-store (`Arc<dyn RootFetch>`) is a constructor argument (`Log::new(.., roots)`,
-`MemoryLog::handle(.., roots)`); `NoRoots` fails closed (`RootUnavailable`). Reads return
-`ReadResult<T> = Result<T, Refusal>`; writes return `WriteResult<T> = Result<T, WriteError>`, where
-`WriteError = Definite(Refusal) | Unknown(Unknown { cause: Append | Register | Keepers })`. `Definite` means
-nothing the call was asked to change changed; `Refusal::Unreachable` is definite only when nothing was sent to
-any member. API-v1 §5 classifies every refusal and gives the replay rule after `Unknown`.
+The seven role traits are `Heads`, `HeadReads`, `SegmentReads`, `Writer`,
+`Maintenance`, `Clock` and `PoolFeed`. A successful hot seal returns the
+`Writer` capability. The exact Rust surface is in
+[`contract/src/roles.rs`](../../contract/src/roles.rs).
+Implementations receive their `RootFetch` at construction. `NoRoots` refuses
+a required fetch with `RootUnavailable`.
+
+Reads return `ReadResult<T> = Result<T, Refusal>`. Writes return
+`WriteResult<T> = Result<T, WriteError>`. A definite refusal from `send`
+claims no positions. Its `Pending` distinguishes a committed outcome from
+a definite refusal or an unknown append. See [append outcomes in SPEC](SPEC.md#93-interface-primitives-api-v1).
 
 | Role | Call | Who | Contract |
 | --- | --- | --- | --- |
@@ -371,6 +372,9 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 | `Heads` | `birth(db, Birth { image, feed_key, after })` | in scope | Create-only `Cold(image)` at `after + 1`. `Birth::empty` supplies the empty cut and database-ID feed key. A move or fork supplies the root, cut and basis, checked through `Head::check_basis` and the configured root fetcher. A pool move retains the original feed key and adopts the checkpoint of the same database in the source pool. |
 | `Heads` | `seal(db, expected, next) -> Sealed` | the head's pool; another pool of its cell and domain only to end it (R88, API-v1 §3.6) | `logkeeper_law::transition` decides (API-v1 §3, §4.1); refusals that need no `E` come before any fence. `Next::Hot { checkpoint }`: fences Hot (if any), creates `K_S` in parallel with keeper genesis, CASes the head and returns `Sealed::Hot { head, writer }`, the only `Writer` of the new segment (the writer is always the sealer). `Next::Park` (Hot→Cold at exactly `E`) builds `RootBasis::Checkpoint(Sealed)`; `Next::Reroot` (Cold→Cold, at least one leaf) builds `RootBasis::Reroot`. `Next::End(Ending)`: `Moved { to, checkpoint }` (from Hot with a checkpoint exact at `E`, from Cold with none; from Hot with none, the R88 live move by the adopting pool into its own pool, ending rootless with `EndCause::Moved { last }`), `Lost { evidence, durable, successor }` (only from Hot when the fence reaches no quorum, else `NotLost`; `durable` or the birth basis, Ruling 5), `Terminal { expected_end, memo }` (TERM-v1: exact at `E` or the cold `through`, else `EndMismatch { actual }`; memo at most 64 bytes, else `MemoTooLarge { len }`). `Split { successors, expected_end }` seals the same exact cut with bounded ordered successor metadata ([Split ending](HEADS-v1.md#split-ending)). Every seal of an `End` head is `Ended { current }`. |
 | `logkeeper::Log` | `take_over(source, expected) -> Sealed` | a node of another pool of `source`'s cell and domain | R88 live cross-pool move (API-v1 §3.6): ends `head/<p>` by a live move at `expected + 1`, then creates `head/<own pool>` `Hot` at `expected + 2`, its first segment continuing the fenced one; completes an interrupted move from the `End` alone; `Exists` if another adopter won, `InvalidBasis` for a final segment of another domain. Inherent on `Log` (not a role trait). |
+| `Heads` | `set_annex(db, expected, annex)` | in scope | CAS the bounded opaque annex of an open head. An already ended head refuses. |
+| `Heads` | `retire_unborn(order)` | in scope | Atomically occupy an absent head with a retirement receipt, or observe the settled result. |
+| `Writer` | `ready()` | the writer | Wait until the pipeline has room to claim another batch. |
 | `Writer` | `send(at, records)` | the writer | Claims and queues the batch. Its `Pending` resolves to `Appended { end, chain, witnessed }` once committed under `K_S`. Definite only if nothing was sent (`Gap`, `TooLarge`, roll due: `Expired`, broken or degraded: `Fenced`/`Expired`/`Unreachable`) or every member refused it (`Fenced`, else `Expired`); otherwise `Unknown(Append)`, a post-send `Fenced` with a member that may hold the batch included: reseal, and the batch landed iff the recovered `E >= last`. |
 | `Writer` | `checkpoint(through, root, last_masking)` | the writer | Returns `Checkpoint` for `through`. In the writer's segment (`through >= base`): `Committed`, the writer's `SignKind::Batch` `BatchSeal` at committed batch end `through` (`NotFound` if not a batch end, `Uncommitted { commit }` if not committed). In a sealed predecessor `P` of the writer's own chain (`Predecessor::Segment` links, at most 64; `P.base <= through <= E(P)`, else `NotFound`): at `through == E(P)`, `Sealed` with the link's quorum fence certificate; below `E(P)`, `Committed` with `P`'s writer seal (`commit = E(P)`) at a batch end of `P`, only if this process wrote `P` (self-seal / roll), else `Needed { through: E(P) }`. `last_masking` outside `[masking_base, through]` of the named segment is `InvalidBasis`. Verified by the unchanged `Checkpoint::verify` (SPEC §3.3). |
 | `Writer` | `committed_seal(through)` | the writer | Returns the `BatchSeal` `checkpoint` would put in `Committed` evidence for batch end `through` of the writer's segment: signed by the segment's writer key (`SignKind::Batch`), `last = through`, chain at `through`, `commit >= through`. `NotFound` if not a batch end, `Uncommitted { commit }` until committed. No keeper call. The caller keeps it with a pending cut; after a roll or failover any writer builds the cut's checkpoint with `Checkpoint::committed_from(P's header, through, seal.chain, root, last_masking, seal)`, which `Checkpoint::verify` accepts unchanged (SPEC §3.3). |
@@ -416,17 +420,37 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 ---
 
+## 7. Owner feed
+
+[`PoolFeed`](../../contract/src/roles.rs) reads the owner-addressed seal
+advance stream described in [SPEC §11](SPEC.md#11-pool-change-feed).
+Use the current authenticated view to choose the ranked owners. The stream
+identifies a scope, an interval and the interval's birth epoch. Keep the
+same requested interval on resume, or narrow it within the cursor's proven
+coverage.
+
+| Operation | Return |
+| --- | --- |
+| `advances(stream, view, owners, cursor, interval, limit)` | A verified page and its exclusive continuation position. Its cursor identifies the issuing owner, journal generation and sequence. |
+| `advance_position(stream, view, owners)` | The exclusive tail of a ready owner. The call fetches no seal evidence. |
+| `await_advance(view, cursor, bound)` | The issuing owner's passing cursor or a closed range, or elapsed after the deadline. The caller cancels the hold by dropping the future. |
+
+An invalid cursor or page is refused. A missing or busy owner supplies no
+expiry evidence. A caller reconciles from authoritative heads when the
+eligible owners establish that the required replay position has expired.
+
 ## 8. Format & Wire Versions (Hard Cutover)
 
-| Artifact | New Tag / Version | Older Refused |
+| Artifact | Active format | Codec |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 22` (adds the storage domain, R88) | `<= 21` |
-| `BatchSeal` | `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature`, `BATCH_SEAL_BYTES = 184`, signed under `"logkeeper/batch/v3\0"` (HEADS-v1) | 152-byte `batch/v2`; 112-byte `batch/v1` |
-| Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
-| `SegmentId` hash tag | `"logkeeper/segment/v22\0"` | `<= v21` |
-| `HeadRecord` tag | `"logkeeper/head/v21\0"` | `<= v20` |
-| TLS ALPN | `logkeeper/kernel/3` | Every other identifier |
-| Segment request and reply bodies | `wire::VERSION = 0xDB` | Every other value |
-| Keeper store and WAL events | Version byte `wire::STORE_VERSION = 1` follows every seven-byte keeper file kind and prefixes each event body | Every earlier tag |
-| `KeeperHint` tag | `"logkeeper/keeper-hint/v7\0"` | Every other tag |
-| `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
+| Segment genesis and header | `LOG_FORMAT = 22`. The ID binds the storage domain under `"logkeeper/segment/v22\0"`. | [Segment header](../../contract/src/segment.rs) and [genesis](../../contract/src/genesis.rs) |
+| Head record | `"logkeeper/head/v21\0"` followed by the active log-format field | [Head record](../../contract/src/head.rs) |
+| Unborn fence receipt | `"logkeeper/retired-unborn/v1\0"` | [Receipt](../../contract/src/head.rs) |
+| Batch seal | `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature`, 184 bytes. The signature uses `"logkeeper/batch/v3\0"`. | [Batch codec](../../contract/src/segment.rs) and [signing contexts](../../contract/src/sign.rs) |
+| Sealed record and associated data | `masking u8 ‖ nonce ‖ ciphertext ‖ tag`. The associated data starts with `"logkeeper/payload/v2\0"`. | [Payload sealing](../../contract/src/keys.rs) |
+| TLS ALPN | `logkeeper/kernel/3` | [Transport framing](../../net/src/kwire.rs) |
+| Segment requests and replies | `wire::VERSION = 0xDB` | [Wire](../../proto/src/wire.rs) |
+| Keeper store and WAL events | `wire::STORE_VERSION = 1` follows each seven-byte keeper file kind and prefixes each event body. | [Keeper store](../../keeper/src/store/format.rs) and [wire](../../proto/src/wire.rs) |
+| Placement hint and trie summary | `"logkeeper/keeper-hint/v7\0"` and `"logkeeper/hint-bucket/v1\0"` | [Hint](../../proto/src/hint.rs) |
+| Directory delta, head and lease | `LKVIEW03`, `LKVHEAD3` and `LKLEASE1` | [View codec](../../proto/src/directory/view/codec.rs) and [lease](../../proto/src/directory/view_lease.rs) |
+| Key-home envelopes and keyring | `RKH1` live envelope, `RKX1` tombstone, `KEYRING_FORMAT = 3` | [Key home](../../keyhome/src/home.rs) and [keyring](../../keyhome/src/keyring/format.rs) |

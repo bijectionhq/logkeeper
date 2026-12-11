@@ -1,5 +1,9 @@
 # TERM-v1 and API-v1: implementation specification
 
+> Historical design record. The current specification covers [head transitions and append outcomes](SPEC.md#9-term-v1-and-api-v1-built-unverified).
+> The [contract](CONTRACT.md) defines the active API and encodings.
+
+
 Date: 2026-12-04. Tree: `origin/main` at `d993ef68` (crate-graph wave 5: the contract, client, net and
 proto behind root facades). Status: **built, unverified** (c1 `9806eb7c`, c2 `9917aa9c`, c3 `41776a5b`,
 c4 `ae696685`, c5 `e60001eb`, c6 `d130fba6`, c7 `24b3f636`; nothing compiled or run, see `VERIFY-DEBT.md`;

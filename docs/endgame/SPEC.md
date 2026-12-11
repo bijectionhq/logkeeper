@@ -1,8 +1,11 @@
 # Logkeeper Specification (IDEAL §0)
 
-> **Authoritative specification for Logkeeper.** Replaces all prior revisions
-> The Rust consumer interface is documented in [CONTRACT.md](CONTRACT.md) and
-> the code layout in [IMPLEMENTATION.md](IMPLEMENTATION.md).
+This specification governs Logkeeper's runtime and storage laws. The
+[contract](CONTRACT.md) owns the consumer API and formats. The
+[implementation map](IMPLEMENTATION.md) points to their source.
+The API, heads and scale design records preserve the rationale and original
+revisions. RTDB's shard records describe its version grants, global state and
+transactions above Logkeeper.
 
 ---
 
@@ -90,7 +93,7 @@ segment compare the full `DbRef`. Its guarantees:
   - `Log::append` seals each record payload under `K_S` using AES-256-GCM
     (`ring`) with a fresh random 96-bit nonce. The sealed record is
     `masking u8 ‖ nonce (12) ‖ ct ‖ tag (16)`, and the masking bit is also in
-    the AAD `payload_aad(segment, position, masking) = "logkeeper/payload/v2\0" ‖ segment u128 ‖ position u64 ‖ masking u8`.
+    the AAD `payload_aad(segment, position, masking)` binds the segment, position and masking bit under the [payload context](CONTRACT.md#8-format--wire-versions-hard-cutover).
   - **Masking bit:** the leaf is `ciphertext_leaf(record.masking, sealed) =
     SHA-256(record.masking as u8 ‖ sealed)`. Every batch seal, checkpoint
     and inclusion proof binds the masking bit without `K_S`. `Record` keeps
@@ -154,7 +157,7 @@ segment compare the full `DbRef`. Its guarantees:
 ### 2.1 Segment Genesis & Fixed-Size `SegmentHeader`
 
 Each segment is named by `SegmentId` = first 16 bytes of
-`SHA-256("logkeeper/segment/v22\0" ‖ header.bytes())`, where `SegmentHeader`
+the hash of the canonical header under the [segment ID context](CONTRACT.md#8-format--wire-versions-hard-cutover), where `SegmentHeader`
 carries:
 
 - `format: u16` (`LOG_FORMAT` from [the contract](CONTRACT.md#8-format--wire-versions-hard-cutover); older formats are refused)
@@ -282,13 +285,11 @@ anything beyond the writer and in-scope requests below.
 
 ### 2.3 Liveness Hints
 
-Keepers optionally publish `KeeperHint` (`"logkeeper/keeper-hint/v6\0"`, TTL
-default 30 s, republished every `TTL / 3`; state `Active` or `Draining`, an optional
-trailer defaulting to `Active`) in the registers bucket. A zone's buckets form a binary
-trie over `h(keeper)` bits (extendible hashing, [SCALE-v1](SCALE-v1.md) S6): a bucket is
-named by its bit prefix, `hint/<cell>/<zone>/b<p>/`, and its summary `.../_members`
-(`"logkeeper/hint-bucket/v1\0"`) is either a leaf of at most `MAX_BUCKET_MEMBERS` (64)
-hints or `Split{depth}`. A keeper keeps its leaf current by compare-and-set, best effort;
+Keepers optionally publish a `KeeperHint` in the registers bucket every
+third of its TTL. A zone's buckets form a binary trie over the keeper hash.
+A bucket is named by its bit prefix `hint/<cell>/<zone>/b<p>/`. Its
+`_members` summary is either a leaf of at most `MAX_BUCKET_MEMBERS` hints
+or a split containing the depth. A keeper keeps its leaf current by compare-and-set, best effort;
 one that would overfill its leaf writes both children, then sets the parent to `Split`;
 buckets never merge. Summaries are always written, an empty leaf too, and nothing is
 listed (S8). Hints are pure liveness metadata (never authority): a node walks to the
@@ -498,12 +499,14 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 Every signature passes through `sign(kind: SignKind, bytes: &[u8])`, signing
 `kind.context() ‖ bytes`:
 
-| `SignKind` | Context string | Key | Purpose |
-| --- | --- | --- | --- |
-| `Batch` | `"logkeeper/batch/v3\0"` | Segment writer key (Ed25519) | Append, beacon, and `CheckpointEvidence::Committed` `BatchSeal`s over `segment ‖ last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit` (HEADS-v1) |
-| `Checkpoint` | `"logkeeper/checkpoint/v1\0"` | Segment writer key (Ed25519) | Reserved domain-separated context (never accepted on `BatchSeal`) |
-| `Fenced` | `"logkeeper/fenced/v1\0"` | Keeper CA identity key | `SignedFenced` quorum fence replies |
-| `Attestation` | `"logkeeper/attestation/v1\0"` | Node CA identity key | Node attestations |
+| Kind | Signing key | Evidence |
+| --- | --- | --- |
+| `Batch` | Segment writer key | Batch and committed-checkpoint seals |
+| `Checkpoint` | Segment writer key | Reserved checkpoint context |
+| `Fenced` | Keeper CA identity key | Quorum fence replies |
+| `Attestation` | Node CA identity key | Node attestations |
+| `Witness` | Keeper CA identity key | Nonce-bound keeper time |
+| `View` | Keeper CA identity key | Signed directory transitions and leases |
 
 No two `SignKind` values ever cross-verify.
 
@@ -649,13 +652,6 @@ anchors applies to new handshakes.
 
 ---
 
-### Keeper change feed
-
-The keeper source preserves the IDEAL scale rule (L9). It records a bounded seal advance for the
-affected database of an Append or advancing Beacon, and seeks only the requested pool and feed-key
-intervals. A watcher checks the returned evidence against its database cut. A retired cursor
-forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side).
-
 ## 8. Canonical formats
 
 [CONTRACT §8](CONTRACT.md#8-format--wire-versions-hard-cutover) lists the
@@ -664,19 +660,16 @@ format before admitting evidence.
 
 ## 9. TERM-v1 and API-v1 (built, unverified)
 
-> **Status: built, unverified** (API-v1 commits c1 to c7, 2026-12-04; nothing was compiled or run:
-> `VERIFY-DEBT.md` lists what the final pass owes, `PROOF-TASKS.md` the proofs). The rules below are
-> normative. The exact signatures, the full transition table, the error classification and the commit plan
-> are in [API-v1.md](API-v1.md). As built, three rules follow the design partner's conditions rather than the
-> first text: an oversized memo is `MemoTooLarge { len }` (TM7); `Unreachable` is definite only when nothing
-> was sent to any member, so a seal whose fence or genesis reached no quorum is `Unknown(Keepers)` (TM2, A3);
-> and a sent append every member refused for a reason other than `Fenced` or `Expired` is `Unknown` (A3).
+The transition law decides the head operation. The client and the reference
+implementation perform the resulting effects and use the refusal and replay
+rules below. The [verification inventory](../../verification/README.md)
+tracks the remaining checks.
 
 ### 9.1 One seal table
 
 - **S1 (One decision).** Every `seal` decides through `logkeeper_law::transition(head, next, recovered)`.
   This is a pure, total function: each input gives a `Transition` or a typed refusal, never a panic or an
-  overflow. Verus proves it equal to API-v1.md §3. `Log::seal` and `MemoryLog::seal` only carry out the
+  overflow. Its verification obligation covers that decision table. `Log::seal` and `MemoryLog::seal` only carry out the
   transition it returns (fence, prepare, build the basis, CAS), and decide nothing of their own.
 - **S2 (Fence once, when needed).** A refusal that does not depend on the recovered end is returned before
   any fence. Only a hot head is fenced.
@@ -692,7 +685,7 @@ format before admitting evidence.
 - **TM1 (Cause).** `Head::End` carries `cause: EndCause = Moved { to } | Lost { successor } | Terminal {
   last, memo }` in place of `successor` and `lost`. A `Lost` cause needs a `RootBasis::Lost` basis
   (else `UnprovenLoss`). A `Lost` basis under another cause (a cold head born after a declared loss, then
-  ended) is admitted iff its carried loss evidence verifies (else `UnprovenLoss`). `HEAD_TAG` becomes `"logkeeper/head/v14\0"`.
+  ended) is admitted iff its carried loss evidence verifies (else `UnprovenLoss`).
 - **TM2 (Exact end).** `seal(Next::End(Ending::Terminal { expected_end, memo }))` fences a hot head at a
   quorum and recovers `E`, or reads a cold head's `through`. It installs `End { end, cause: Terminal }` only
   if that end equals `expected_end`. Otherwise it is refused `EndMismatch { actual }` and the head is unchanged.
@@ -728,15 +721,8 @@ format before admitting evidence.
   - dropping it zeroizes its signer and `K_S` and stops its beacons;
   - once the segment is known fenced, `send` refuses a definite `Fenced` without sending anything;
   - holding it never implies liveness.
-- **A2 (Roles).** The log interface is five object-safe traits:
-  - `Heads` (`create`, `adopt`, `seal`);
-  - `Reads` (`head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed`, and HEADS-v1's
-    `latest_seal`, `seals_after`, `seal_holding` and the default `heads`);
-  - `Writer`;
-  - `Maintenance` (`fence`, `trim`, `drop_segment`);
-  - `Clock` (`witness`).
-
-  `RootFetch` is a constructor argument, and nothing sets it later.
+- **A2 (Roles).** [CONTRACT §5](CONTRACT.md#5-operations-role-traits-api-v1)
+  defines the consumer roles. `RootFetch` is a constructor argument.
 - **A3 (Outcome).**
   - Reads return `Result<T, Refusal>`.
   - Writes return `Result<T, WriteError>`, where `WriteError = Definite(Refusal) | Unknown(Unknown)`.
@@ -748,7 +734,7 @@ format before admitting evidence.
     is resolved by `reseal`: it landed iff the recovered `E >= last`.
   - `Unreachable` is `Definite` only when nothing was sent to any member; any send, even unacknowledged, is
     `Unknown`.
-- **A4 (Pipelined appends, [API-v1 §5.4](API-v1.md#54-pipelined-appends-normative-bijection-s6-rtdb-group-commit)).**
+- **A4 (Pipelined appends, [Writer contract](CONTRACT.md#5-operations-role-traits-api-v1)).**
   - `Writer::send` claims a batch's positions and queues it in one step, so sends claim in call order. Its
     `Pending` resolves to the outcome.
   - At most `LogConfig::pipeline_depth` appends are undelivered. At the bound, `send` refuses `Busy` and
@@ -760,11 +746,29 @@ format before admitting evidence.
   - After a failure, every later sent append fails as `WriteError::for_later_append` says: definite after
     definite, `Unknown(Append)` after unknown. Every unsent one fails definitely.
 
+### 9.4 Resolve an unknown outcome
+
+After an unknown append, reseal and recover the certified segment end.
+A batch landed exactly when the recovered end includes its last position.
+The committed batches form a prefix of the ordered sends. Append the
+remaining records starting at the recovered end plus one. For an ended
+head, use its certified cut or the retained segment evidence for an earlier
+segment.
+
+After an unknown register operation, re-read the head. Retry at the original
+expected version if it still stands. A seal may also retry on a newer
+observation when only the annex changed. If an ending won, compare it with
+the requested ending. If another hot head won and this node has no writer,
+seal from the observed version to acquire a new writer. An annex write is
+settled only by an observation of its requested bytes at an advanced
+version.
+
 ## 10. HEADS-v1 (built, unverified)
 
-[HEADS-v1](HEADS-v1.md) makes a segment's writer seals a hash chain, so that equivocation is evident from two seals:
+A segment's writer seals form a hash chain. Two verified seals can establish equivocation.
 
-- **H1.** A seal is `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature` with the scheme defined in CONTRACT §8. A re-signature keeps `previous_last`, `previous`, `chain` and `plain_root`.
+- **H1.** The seal uses the [contract format](CONTRACT.md#8-format--wire-versions-hard-cutover).
+  A re-signature keeps `previous_last`, `previous`, `chain` and `plain_root`.
 - **H2.** Keeper admission of `previous`: K8 in §2.2.
 - **H3 to H5, H8, H9.** Seal reads:
   - `SegmentReads::latest_seal`: one query round;
@@ -772,7 +776,17 @@ format before admitting evidence.
   - `SegmentReads::seal_holding`: the stored seal of the batch holding a position;
   - `Writer::committed_seal_holding`: a fresh seal of the batch holding a position;
 - **H6.** Custody consequences carry the exact batch's seal.
-- **H7.** `law::seals_equivocate` decides equivocation from two seals.
+- **H7.** `law::seals_equivocate` detects incompatible seals of the same end,
+  adjacent seals whose chains disagree, and overlapping spans. A keeper
+  refuses with evidence it actually holds. An observed equivocation on a
+  send is definite only when every member refused. A partial or unknown
+  acceptance requires reseal with the evidence retained.
+- A recovery bound verifies a contiguous chain through the held seal at a
+  quorum. The bound ends at that seal's exact digest and position.
+- An annex CAS preserves the head's cut, writer identity and lifecycle.
+  A split ends the source at a certified exact cut and records ordered
+  successor anchors. [The head operation contract](CONTRACT.md#5-operations-role-traits-api-v1)
+  describes admission for both.
 - **SEALREC-v1.** After a drop, an auditor can anchor only at `E(S)`, through the fence certificate, and at a
   `Committed` checkpoint's `through`, through the writer seal. It can never anchor at an arbitrary cut, so
   receipts carry the exact seal, captured before the reply.
@@ -845,3 +859,34 @@ head remains at its certified final cut with its successor anchors.
 [The operator guide](../operator-guide.md#build-and-configure) describes
 the keeper launch and directory configuration. A deployed directory
 uses explicit application pool names and a common cell drift bound.
+
+## 12. Bounded work
+
+Existing segment operations address the members named in genesis.
+Placement and address resolution walk the bounded hint buckets in §2.3.
+A placement considers the two highest-ranked eligible keepers in a zone
+and prefers the lower load relative to capacity. The node only explores
+its bounded ranked buckets in each configured zone.
+Orphan collection lists a single database's key prefix and is subject to
+the head-version and predecessor checks in §1.
+
+A fresh witness samples up to `QUORUM + 1` zones and up to two keepers per
+zone. Verified median inliers must span a quorum of distinct zones.
+The caller's nonce binds that evidence to its request. `bounded_time`
+may widen a still-valid witnessed interval on demand, using local elapsed
+time and the drift bound. It obtains a new witness when the reuse bound
+or the maximum width would be exceeded.
+
+Keeper segment mutations share the WAL group commit. Replies dependent
+on those mutations wait for the durable group, and recovery uses the
+generation checkpoint and WAL tail. Owner journals have their own
+durability and acknowledgement boundary as described in §11.3.
+
+Nodes connect to a keeper on demand. A second connection is opened when
+concurrent bytes fill the first connection's window. HTTP/2 streams carry
+independent calls under the connection's authenticated caller.
+The keeper charges each admitted body and queued reply to separate
+process-wide byte budgets. The charge follows the work until its buffer
+is released. An exhausted budget resets that stream. Idle connections
+close and are retired from the client's pool. Renewed identities are
+presented on new connections while in-flight calls drain.

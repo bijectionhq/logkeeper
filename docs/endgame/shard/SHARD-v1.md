@@ -1,5 +1,9 @@
 # SHARD-v1: one database, N shards, N = 1 as the base case
 
+> RTDB design record. See the [Logkeeper owner feed specification](../SPEC.md#11-pool-change-feed)
+> and [consumer contract](../CONTRACT.md#7-owner-feed) for the Logkeeper boundary.
+
+
 **Draft 3**, 2026-12-05. Status: **proposal for the owner's decision.**
 - History: draft 1 `fc55b1ae`, draft 2 `323b3a78`.
 - Reviews: `CONVERGENCE.md` (round 1 and round 2), `reviews/` and `reviews/round2/`. Requirements: `REQUIREMENTS.md`.

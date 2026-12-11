@@ -1,5 +1,9 @@
 # SCALE-v1: constant per-operation cost in the size of the cell
 
+> Historical design record. The current specification covers [bounded work](SPEC.md#12-bounded-work) and the [owner feed](SPEC.md#11-pool-change-feed).
+> The [contract](CONTRACT.md) defines the active API and encodings.
+
+
 Status: approved by the owner 2026-12-04; S1–S5 and v1.1's S6–S8 built (unverified): written and landed, nothing compiled, run or
 proved until the final pass (`VERIFY-DEBT.md`; `docs/endgame/TRACE.md` § SCALE-v1).
 

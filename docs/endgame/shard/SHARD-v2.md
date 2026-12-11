@@ -1,5 +1,9 @@
 # SHARD-v2: one version line, one database per shard
 
+> RTDB design record. See the [Logkeeper owner feed specification](../SPEC.md#11-pool-change-feed)
+> and [consumer contract](../CONTRACT.md#7-owner-feed) for the Logkeeper boundary.
+
+
 Status: **adopted by the owner on 2026-12-09**, who ordered its implementation end to end on RTDB main. SHARD-v2 replaces the parts of SHARD-v1 it names. Everything else in SHARD-v1 stands, including the §0–§5 model and the §13 as-built record. N = 1 is unchanged.
 
 Origin: three independent designers reviewed SHARD-v1 as implemented. Over five rounds they wrote independent reviews, settled their disagreements, and signed off. All three signed rev 3. Two splits that remained were decided by a ruling, marked **[ruling]**. Tags (A), (B) and (C) name the designer behind an edit. Section numbers in parentheses, such as "(§7)" inside §1, refer to SHARD-v1 where they name a SHARD-v1 concept.
