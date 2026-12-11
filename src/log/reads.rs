@@ -123,10 +123,14 @@ impl SegmentReader {
             }
             // TERM-v1 (API-v1 §4.4): the fenced final segment ends at `end`,
             // and its predecessors are walked exactly as from a hot genesis.
+            // An R88 live move records its fenced final segment the same way.
             Head::End {
                 end,
                 cause:
                     EndCause::Terminal {
+                        last: Some(last), ..
+                    }
+                    | EndCause::Moved {
                         last: Some(last), ..
                     },
                 ..

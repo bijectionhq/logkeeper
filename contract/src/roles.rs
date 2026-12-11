@@ -453,11 +453,16 @@ pub async fn feed_via(
         }
         // TERM-v1 (API-v1 §4.4): a terminal end from Hot keeps its fenced
         // final segment; feeds walk down from it, and `read` caps at `end`.
+        // An R88 live move keeps it the same way.
         Head::End {
             end,
-            cause: EndCause::Terminal {
-                last: Some(last), ..
-            },
+            cause:
+                EndCause::Terminal {
+                    last: Some(last), ..
+                }
+                | EndCause::Moved {
+                    last: Some(last), ..
+                },
             ..
         } => {
             if from > end {

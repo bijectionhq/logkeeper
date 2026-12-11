@@ -13,6 +13,7 @@ mod drop_and_keys;
 mod expiry;
 mod fence_and_recovery;
 mod genesis;
+mod live_move;
 mod orphan_gc;
 mod pipeline;
 mod placement_and_hints;

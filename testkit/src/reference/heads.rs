@@ -6,7 +6,7 @@ use logkeeper::seal_plan::{
     BirthLoss, BirthStep, FenceOutcome, Planned, Recovered, check_planned, check_seal_inputs, successor,
 };
 use logkeeper_contract::{
-    Birth, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, Head,
+    Birth, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, Ending, Head,
     HeadRecord, HeadSlot, HeadVersion, Heads, Key32, LOG_FORMAT, MAX_HEAD_ANNEX, Next,
     Refusal, RetireUnborn, RetireUnbornOutcome, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef,
     UnknownCause, Versioned, WriteError, WriteResult,
@@ -36,6 +36,15 @@ impl MemoryLog {
                 let mut world = self.lock();
                 let record = world.head_record(db)?.cloned().ok_or(Refusal::NotFound)?;
                 let feed_key = record.feed_key.clone();
+                // R88 live move (`Moved` without a checkpoint from Hot) goes
+                // only into another pool, by its adopter (`Log::take_over`);
+                // the reference world seals its own pool only, so it is
+                // `InvalidBasis` here, as `Log::seal` answers its own pool.
+                if matches!(record.head, Head::Hot { .. })
+                    && matches!(next, Next::End(Ending::Moved { checkpoint: None, .. }))
+                {
+                    return Err(Refusal::InvalidBasis.into());
+                }
                 let observed = Versioned::from(record);
                 let annex_only = observed.version > expected
                     && previous.is_some_and(|head| head.differs_only_by_annex(&observed));

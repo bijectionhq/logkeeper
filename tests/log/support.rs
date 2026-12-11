@@ -127,6 +127,30 @@ impl World {
         .unwrap()
     }
 
+    /// Node `n`'s log in `pool`, its certificate naming storage domain
+    /// `domain` (R88: another domain than the test domain is out of scope).
+    pub(super) fn log_in_domain(&self, n: u8, pool: PoolId, domain: logkeeper_contract::DomainId) -> Log {
+        Log::new(
+            self.keepers.port_in(
+                key(n),
+                NodeId(u128::from(n)),
+                cell(),
+                Some(domain.clone()),
+                pool.clone(),
+            ),
+            self.registers.clone(),
+            self.segment_keys.clone(),
+            KeeperSet::new(self.keepers.members()),
+            cell(),
+            domain,
+            pool,
+            self.config.clone(),
+            self.keepers.identities(),
+            self.roots.clone(),
+        )
+        .unwrap()
+    }
+
     pub(super) fn log_in(&self, n: u8, pool: PoolId) -> Log {
         self.log_with(n, pool, self.roots.clone())
     }

@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use logkeeper_contract::{
-    CellId, D_SEG, DbRef, DomainId, EndCause, Head, HeadRecord, HeadSlot, IdentityVerifier, KeeperId, KeyDigest, Lsn,
+    CellId, D_SEG, DbRef, DomainId, EndCause, Ending, Head, HeadRecord, Next, HeadSlot, IdentityVerifier, KeeperId, KeyDigest, Lsn,
     MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, ReadResult, Refusal, RootFetch, SegmentId,
     SegmentKeyError, SegmentKeys, SegmentRef, UnknownCause, WITNESS_REUSE, Witnessed, WriteError,
 };
@@ -545,6 +545,50 @@ impl HeadAuthority {
         }
     }
 
+    /// R88 foreign endings, before any I/O: a node may seal a head of another
+    /// pool of its cell only to end it, by a live move into its own pool
+    /// ([`Ending::Moved`] without a checkpoint, the same database), a terminal
+    /// seal (dispose) or a declared loss. Every other seal of a foreign head
+    /// (`Hot`, `Park`, `Reroot`, a checkpointed move or `Split`) is
+    /// `NotInScope`. [`Self::scoped_foreign_head`] then checks the domain.
+    fn foreign_ending(&self, db: &DbRef, next: &Next) -> ReadResult<()> {
+        self.scoped_cell(db)?;
+        match next {
+            Next::End(Ending::Moved { checkpoint: None, .. })
+            | Next::End(Ending::Terminal { .. })
+            | Next::End(Ending::Lost { .. }) => Ok(()),
+            _ => Err(Refusal::NotInScope),
+        }
+    }
+
+    /// A foreign head may be ended only when it names this node's storage
+    /// domain (a hot genesis, final segment or checkpoint segment header):
+    /// fail closed, so a head naming no segment is `NotInScope` here.
+    fn scoped_foreign_head(&self, record: &HeadRecord) -> ReadResult<()> {
+        match head_domain(&record.head) {
+            Some(domain) if *domain == self.domain => Ok(()),
+            _ => Err(Refusal::NotInScope),
+        }
+    }
+
+    /// R88 live move rules, for every sealer: a `Moved` without a checkpoint
+    /// from `Hot` goes only to `(this node's pool, the same database)`, and
+    /// never to the head's own pool (`InvalidBasis`). From a foreign `Cold`
+    /// head it is a cold move, which only the head's own pool may seal.
+    fn live_move(&self, db: &DbRef, head: &Head, next: &Next) -> ReadResult<()> {
+        let Next::End(Ending::Moved { to, checkpoint: None }) = next else {
+            return Ok(());
+        };
+        match head {
+            Head::Hot { .. } if to.0 != self.pool || to.0 == db.pool || to.1 != db.db => {
+                Err(Refusal::InvalidBasis)
+            }
+            Head::Hot { .. } => Ok(()),
+            _ if db.pool != self.pool => Err(Refusal::NotInScope),
+            _ => Ok(()),
+        }
+    }
+
     /// A head of another pool is readable only within this node's storage
     /// domain: refused `NotInScope` when it names a segment (hot genesis,
     /// final segment, or a sealed checkpoint's segment header) of another
@@ -775,7 +819,8 @@ mod tests {
 fn head_domain(head: &Head) -> Option<&DomainId> {
     match head {
         Head::Hot { genesis, .. } => Some(&genesis.domain),
-        Head::End { cause: EndCause::Terminal { last: Some(last), .. }, .. } => Some(&last.domain),
+        Head::End { cause: EndCause::Terminal { last: Some(last), .. }, .. }
+        | Head::End { cause: EndCause::Moved { last: Some(last), .. }, .. } => Some(&last.domain),
         _ => head.checkpoint().map(|checkpoint| &checkpoint.genesis().domain),
     }
 }

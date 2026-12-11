@@ -796,6 +796,8 @@ fn successor_refines_admission<'a>(
             (HeadShape::Hot, Recovered::Fenced(_), Transition::Park { .. }, NextShape::Park { .. })
             | (HeadShape::Cold { .. }, Recovered::NotRun, Transition::End { kind: EndKind::Moved, .. },
                 NextShape::End(EndingShape::Moved { checkpoint: None }))
+            | (HeadShape::Hot, Recovered::Fenced(_), Transition::End { kind: EndKind::Moved, .. },
+                NextShape::End(EndingShape::Moved { checkpoint: None }))
             | (HeadShape::Hot, Recovered::Fenced(_), Transition::End { kind: EndKind::Terminal, .. },
                 NextShape::End(EndingShape::Terminal { .. }))
             | (HeadShape::Cold { .. }, Recovered::NotRun, Transition::End { kind: EndKind::Terminal, .. },

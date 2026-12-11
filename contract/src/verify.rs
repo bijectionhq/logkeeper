@@ -622,7 +622,7 @@ impl Ending {
                 Ending::Split { expected_end, successors },
                 EndCause::Split { successors: recorded },
             ) => end == expected_end && successors == recorded,
-            (Ending::Moved { to, .. }, EndCause::Moved { to: recorded }) => to == recorded,
+            (Ending::Moved { to, .. }, EndCause::Moved { to: recorded, .. }) => to == recorded,
             (
                 Ending::Lost { successor, .. },
                 EndCause::Lost {

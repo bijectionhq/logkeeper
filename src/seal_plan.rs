@@ -336,7 +336,7 @@ fn cold_successor(
                 to,
                 checkpoint: None,
             }),
-        ) => EndCause::Moved { to },
+        ) => EndCause::Moved { to, last: None },
         (
             law::Transition::End {
                 kind: law::EndKind::Terminal,
@@ -424,7 +424,25 @@ fn fenced_successor(
         ) => {
             let masking = cp.last_masking.max(r.cut.last_masking).min(r.cut.through);
             let root = fetched_root.ok_or(Refusal::RootUnavailable)?;
-            (EndCause::Moved { to }, Some(root), cp.root, masking)
+            (EndCause::Moved { to, last: None }, Some(root), cp.root, masking)
+        }
+        // R88 live move: rootless at the recovered end, like a terminal seal
+        // from Hot; the adopting pool continues the fenced segment `last`.
+        (
+            law::Transition::End {
+                kind: law::EndKind::Moved,
+                ..
+            },
+            Next::End(Ending::Moved {
+                to,
+                checkpoint: None,
+            }),
+        ) => {
+            let cause = EndCause::Moved {
+                to,
+                last: Some(Box::new(segment.genesis.clone())),
+            };
+            (cause, None, NO_ROOT, r.cut.last_masking)
         }
         (
             law::Transition::End {

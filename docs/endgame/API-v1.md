@@ -209,8 +209,11 @@ pub enum Head {
 }
 
 pub enum EndCause {
-    /// A pool move: the successor pool adopts `root` at `end`.
-    Moved { to: (PoolId, DbId) },
+    /// A pool move: the successor pool adopts `root` at `end`. `last` is the
+    /// fenced final segment of an R88 live move (from `Hot` without a
+    /// checkpoint; rootless, the basis the fence's sealed checkpoint): the
+    /// adopting pool continues it and reads walk down from it.
+    Moved { to: (PoolId, DbId), last: Option<Box<SegmentGenesis>> },
     /// A declared loss. `basis` is `RootBasis::Lost`. `successor` names the
     /// database that continues the history, when there is one.
     Lost { successor: Option<(PoolId, DbId)> },
@@ -233,9 +236,11 @@ pub enum Next {
 }
 
 pub enum Ending {
-    /// From `Hot`, `checkpoint` is required and must be exact at `E`; the
-    /// head's `root` is the bytes its verification fetched. From `Cold` it must
-    /// be `None`, and the cold root and basis carry over.
+    /// From `Hot` with a `checkpoint`, it must be exact at `E`; the head's
+    /// `root` is the bytes its verification fetched. From `Hot` without one it
+    /// is the R88 live move (§3.6): only to `(the sealer's own pool, the same
+    /// database)`, another pool of the head's storage domain. From `Cold` it
+    /// must be `None`, and the cold root and basis carry over.
     Moved { to: (PoolId, DbId), checkpoint: Option<Checkpoint> },
     /// Only from `Hot`, and only when the fence reaches no quorum. `durable` is
     /// the newest checkpoint, or `None` for the birth basis (Ruling 5).
@@ -250,7 +255,9 @@ pub enum Ending {
 `length u32 ‖ annex bytes`, bounded by `MAX_HEAD_ANNEX`. `HeadRecord::bytes`/`decode` encode the
 `End` state (tag byte `3`) as `end u64 ‖ root opt ‖ chain 32 ‖ basis ‖ cause ‖ last_masking u64`.
 The cause encoding is:
-- `1 ‖ pool str ‖ db u128` for `Moved`;
+- `1 ‖ pool str ‖ db u128 ‖ opt(u32 len ‖ genesis)` for `Moved` (the final segment of a live
+  move: this database's, its base at or below `end + 1`, `to` the same database in another pool,
+  and no root; R88, in `LOG_FORMAT = 22`);
 - `2 ‖ opt(pool str ‖ db u128)` for `Lost`;
 - `3 ‖ opt(u32 len ‖ genesis) ‖ u16 len ‖ memo` for `Terminal`;
 - `4 ‖ u8 count ‖ (db_ref ‖ filter_digest 32)[count]` for `Split`. A `db_ref` is the canonical
@@ -706,7 +713,6 @@ obligations and `HEAD-ANNEX-transition` in [PROOF-TASKS](PROOF-TASKS.md) for the
 | `SetAnnex` | `NotRun` | `Ok(KeepHead)` |
 | `SetAnnex` | `Fenced(_)` or `NoQuorum` | `Err(Inconsistent)` |
 | `Reroot{..}` | — | `Err(InvalidBasis)`: re-root is Cold→Cold |
-| `End(Moved{checkpoint: None})` | — | `Err(InvalidBasis)`: a move from Hot needs a root exact at `E` |
 | `End(Lost{evidence_covers: false})` | — | `Err(UnprovenLoss)` |
 | any other | `NotRun` | `Ok(Fence)` |
 | `End(Lost{evidence_covers: true})` | `NoQuorum` | `Ok(DeclareLoss)` |
@@ -723,6 +729,7 @@ obligations and `HEAD-ANNEX-transition` in [PROOF-TASKS](PROOF-TASKS.md) for the
 | `End(Moved{checkpoint: Some((t, c))})`, `t > E` | `Fenced(E, _)` | `Err(RootBeyondTail { end: E })` |
 | `End(Moved{checkpoint: Some((E, c))})`, `c != chain_E` | `Fenced(E, chain_E)` | `Err(ChainMismatch)` |
 | `End(Moved{checkpoint: Some((E, chain_E))})` | `Fenced(E, chain_E)` | `Ok(End { kind: Moved, end: E })` |
+| `End(Moved{checkpoint: None})` | `Fenced(E, _)` | `Ok(End { kind: Moved, end: E })`: the R88 live move (§3.6) |
 | `End(Terminal{expected_end: x})`, `x != E` | `Fenced(E, _)` | `Err(EndMismatch { actual: E })` |
 | `End(Terminal{expected_end: E})` | `Fenced(E, _)` | `Ok(End { kind: Terminal, end: E })` |
 | `End(Split{expected_end: x})`, `x != E` | `Fenced(E, _)` | `Err(EndMismatch { actual: E })` |
@@ -760,11 +767,11 @@ The `Reroot` rows keep `RootBasis::fold`'s order (`StaleRoot`, count, chain, bas
 
 - **Order.** Refusals that do not depend on `E` are decided before the fence:
   - `Hot` × `Reroot`;
-  - `Hot` × `Moved` without a checkpoint;
   - `Hot` × `Lost` without covering evidence.
 
-  Today the first two fence and then refuse (§9, OQ-12).
-- **Moved from Hot** needs a checkpoint at `E`. RTDB always parks before it moves, so it never sends this.
+  Today the first fences and then refuses (§9, OQ-12).
+- **Moved from Hot** with a checkpoint needs it at `E`. Without one it is the R88 live move
+  (§3.6), which fences like any other ending (it was refused before the fence until R88).
 - **Terminal** is new: from `Hot` it fences; from `Cold` it is exact on `through`.
 - **`Exhausted`** replaces an unchecked `end.0 + 1` (`Log::prepare`: `base: Lsn(end.0 + 1)`).
 
@@ -789,6 +796,40 @@ The Lean head model (`verification/lean/Logkeeper/Ideal/System.lean`, `Step`) ha
 | `End` × anything → `Ended` | `done` has no successor head step. `moved` permits only the successor's `adopt` as a head step. |
 
 ---
+
+### 3.6 R88: live cross-pool move and foreign endings
+
+A database's head may move to another pool of the same cell and storage domain without a flush.
+The adopter, a node of pool `q`, calls `Log::take_over(source, expected) -> WriteResult<Sealed>`
+for `source` in pool `p` at head version `expected = v`:
+
+1. `seal(source, v, End(Moved { to: (q, db), checkpoint: None }))`: fence the hot segment `S` at
+   a quorum (a non-writer waits out `q` of silence), repair, CAS `head/p` from `v` to
+   `End { end: E, root: None, chain, basis: Checkpoint(Sealed), cause: Moved { to, last: S } }`
+   at `v + 1`.
+2. Adopt: re-fence `S` (the same `E` and chain), prepare `S'` in `(q, db)` with `base = E + 1`,
+   `predecessor = Segment { S, end E, chain, fence }`, the same domain and feed key, and `K_S'`
+   under pool `q`'s KEK expecting `v + 1` (KS-ORPHAN-v1); create `head/q` if absent at `v + 2`,
+   `Hot { S' }`, carrying `head/p`'s annex.
+
+The epoch rises strictly across pools (`v < v + 1 < v + 2`). The old writer loses three ways:
+keepers refuse its appends (`Fenced`), its CAS on `head/p` loses, and `head/q` is create-only.
+After a crash between the steps any node of `q` completes step 2 from `head/p`'s `End` alone
+(`expected` is then not consulted). Of two racing adopters one creates `head/q`; the other answers
+`Exists`, and its `S'` is fenced unused and its `K_S'` recorded as an orphan.
+
+Who may seal what (client and keepers agree; `Own` and `Domain` verb classes, CONTRACT §2):
+
+| Sealer | Seals admitted |
+| --- | --- |
+| The head's own pool | every `Next` the law admits, except a live move (`InvalidBasis`) |
+| Another pool of the head's cell and domain | `End(Moved { to: (own pool, same db), checkpoint: None })` from `Hot`, `End(Terminal)`, `End(Lost)`; any other `Next` is `NotInScope`; a live move elsewhere is `InvalidBasis` |
+| Another domain or cell | nothing (`NotInScope`) |
+
+A foreign head must name the sealer's domain (a hot genesis, final segment or checkpoint segment
+header); a head naming none is `NotInScope` to another pool (fail closed). Adopting an `End`
+whose final segment is of another domain is `InvalidBasis`. `head()` and feeds read another pool's
+database within the domain; a head naming another domain is `NotInScope`.
 
 ## 4. TERM-v1 protocol
 

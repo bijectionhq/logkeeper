@@ -370,3 +370,111 @@ async fn a_moved_predecessor_key_is_listed_with_its_pool_and_never_an_orphan() {
     ));
     assert!(world.segment_keys.has_live(s_old.id));
 }
+
+/// R88 test 10, live move. `q` takes `p`'s hot database over without a
+/// flush (`Log::take_over`): `head/p` ends `Moved { to: (q, db), last: S }`
+/// rootless, and `head/q`'s first segment continues `S`. `admit_drop` walks
+/// the edge to `head/q`'s chain, which names `S` as its predecessor, so a
+/// checkpoint of the database in `q` through `E(S)` or beyond covers the drop
+/// of `S`; a checkpoint off the edge does not.
+#[tokio::test(start_paused = true)]
+async fn a_live_moved_segment_is_dropped_under_the_target_pools_checkpoint() {
+    let world = World::new(Q);
+    let pool_q = PoolId::new("pool-q").unwrap();
+    let db = world.db(75);
+    let moved_db = DbRef {
+        pool: pool_q.clone(),
+        ..db.clone()
+    };
+    let old = world.log(1);
+    let (head, w) = wake(&old, &db, 1).await;
+    let s_old = hot(&head);
+    world.keepers.drop_beacons(3);
+    w.send(Lsn(1), vec![rec(b"a"), rec(b"b")]).unwrap().await.unwrap();
+    // A non-writer fence waits out `q` of silence.
+    tokio::time::sleep(Q * 2).await;
+
+    let new = world.log_in(2, pool_q.clone());
+    let (taken, moved_writer) = hot_parts(new.take_over(&db, head.version).await.unwrap());
+    assert_eq!(hot(&taken).genesis.base, Lsn(3));
+    let ended = new.head(&db).await.unwrap().unwrap();
+    assert!(matches!(
+        &ended.value,
+        Head::End { root: None, cause: EndCause::Moved { last: Some(_), .. }, .. }
+    ));
+    let app_q = moved_writer
+        .send(Lsn(3), vec![rec(b"c")])
+        .unwrap()
+        .await
+        .unwrap();
+    let root_q = Bytes::from_static(b"q@3 live");
+    let cp_q = moved_writer
+        .checkpoint(Lsn(3), root_digest(&root_q), Lsn(0))
+        .unwrap();
+    world.roots.put(
+        root_q,
+        moved_db.clone(),
+        Lsn(3),
+        app_q.chain,
+        RootBasis::Checkpoint(Box::new(cp_q.clone())),
+    );
+
+    // The same database in a pool the edge does not name never covers.
+    let mut off_edge = cp_q.clone();
+    off_edge.db = DbRef {
+        pool: PoolId::new("pool-r").unwrap(),
+        ..moved_db.clone()
+    };
+    assert_eq!(
+        new.drop_segment(&s_old, &off_edge).await,
+        Err(WriteError::Definite(Refusal::InvalidBasis))
+    );
+    assert!(world.segment_keys.has_live(s_old.id));
+
+    // The target pool's checkpoint, through 3 >= E(S) = 2, covers it.
+    assert_eq!(new.drop_segment(&s_old, &cp_q).await, Ok(()));
+    assert!(world.segment_keys.is_deleted(s_old.id));
+    moved_writer.send(Lsn(4), vec![rec(b"d")]).unwrap().await.unwrap();
+}
+
+/// R88 test 12, live move. After `Log::take_over`, the database's key prefix
+/// holds `K_S` wrapped under pool `p` and `K_S'` under pool `q`: one listing
+/// authenticates both, each with its pool, and `S`'s key is no orphan of
+/// `head/q`'s chain, which `drop_orphan_key` reaches through the `Moved` edge.
+#[tokio::test(start_paused = true)]
+async fn a_live_moved_predecessor_key_is_listed_with_its_pool_and_never_an_orphan() {
+    let world = World::new(Q);
+    let pool_q = PoolId::new("pool-q").unwrap();
+    let db = world.db(76);
+    let old = world.log(1);
+    let (head, w) = wake(&old, &db, 1).await;
+    let s_old = hot(&head);
+    world.keepers.drop_beacons(3);
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
+    tokio::time::sleep(Q * 2).await;
+
+    let new = world.log_in(2, pool_q.clone());
+    let (taken, _moved_writer) = hot_parts(new.take_over(&db, head.version).await.unwrap());
+    let s_new = hot(&taken);
+
+    let mut listed = world.segment_keys.list(db.db).await.unwrap();
+    listed.sort_by_key(|key| key.segment.0);
+    let mut expected = vec![
+        (s_old.id, PoolId::new("pool").unwrap()),
+        (s_new.id, pool_q.clone()),
+    ];
+    expected.sort_by_key(|(segment, _)| segment.0);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|key| (key.segment, key.pool.clone()))
+            .collect::<Vec<_>>(),
+        expected,
+        "one listing spans both pools, each key with its wrapping pool"
+    );
+    assert!(matches!(
+        new.drop_orphan_key(&s_old).await,
+        Err(WriteError::Definite(Refusal::Needed { .. }))
+    ));
+    assert!(world.segment_keys.has_live(s_old.id));
+}

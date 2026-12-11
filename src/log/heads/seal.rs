@@ -20,8 +20,19 @@ impl Log {
         next: Next,
         sent: &mut bool,
     ) -> WriteResult<Sealed> {
-        self.scoped_own(db)?;
+        // R88: the own pool seals anything the law admits; another pool of
+        // the same storage domain only ends a head (`foreign_ending`).
+        let foreign = db.pool != self.heads.pool;
+        if foreign {
+            self.heads.foreign_ending(db, &next)?;
+        } else {
+            self.scoped_own(db)?;
+        }
         let (mut current, mut tag) = self.heads.read_head(db).await?.ok_or(Refusal::NotFound)?;
+        if foreign {
+            self.heads.scoped_foreign_head(&current)?;
+        }
+        self.heads.live_move(db, &current.head, &next)?;
         // A writer's reseal already read its head. Accept an annex-only
         // update between that observation and this one.
         let annex_only = current.version > expected

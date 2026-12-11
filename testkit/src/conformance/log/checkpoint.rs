@@ -357,7 +357,7 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
             chain,
             basis: basis @ RootBasis::Checkpoint(_),
             last_masking,
-            cause: EndCause::Moved { to },
+            cause: EndCause::Moved { to, last: None },
         } if to == (target.pool.clone(), target.db) => (root, end, chain, basis, last_masking),
         other => panic!("expected a moved End with a Checkpoint basis, got {other:?}"),
     };

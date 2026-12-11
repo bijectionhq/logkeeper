@@ -117,8 +117,16 @@ pub enum Head {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EndCause {
-    /// A pool move: the successor pool adopts `root` at `end`.
-    Moved { to: (PoolId, DbId) },
+    /// A pool move: the successor pool adopts `root` at `end`. `last` is the
+    /// fenced final segment of an R88 live move (sealed from `Hot` without a
+    /// checkpoint; the head is rootless and its basis is the fence's sealed
+    /// checkpoint): the adopting pool's first segment continues it, and reads
+    /// walk down from it. `None` for a move with a root (from `Cold`, or from
+    /// `Hot` with an exact checkpoint).
+    Moved {
+        to: (PoolId, DbId),
+        last: Option<Box<SegmentGenesis>>,
+    },
     /// A declared loss. `basis` is `RootBasis::Lost`. `successor` names the
     /// database that continues the history, when there is one.
     Lost { successor: Option<(PoolId, DbId)> },
@@ -331,10 +339,17 @@ impl HeadRecord {
                 out.extend_from_slice(chain);
                 basis.put(&mut out);
                 match cause {
-                    EndCause::Moved { to: (pool, db) } => {
+                    EndCause::Moved { to: (pool, db), last } => {
                         out.push(1);
                         put_str(&mut out, pool.as_str());
                         out.extend_from_slice(&db.0.to_be_bytes());
+                        match last {
+                            None => out.push(0),
+                            Some(genesis) => {
+                                out.push(1);
+                                put_bytes(&mut out, &genesis.bytes());
+                            }
+                        }
                     }
                     EndCause::Lost { successor } => {
                         out.push(2);
@@ -417,9 +432,26 @@ impl HeadRecord {
                 let chain = input.array()?;
                 let basis = RootBasis::read(&mut input)?;
                 let cause = match input.u8()? {
-                    1 => EndCause::Moved {
-                        to: (PoolId::new(input.string()?)?, DbId(input.u128()?)),
-                    },
+                    1 => {
+                        let to = (PoolId::new(input.string()?)?, DbId(input.u128()?));
+                        let last = match input.u8()? {
+                            0 => None,
+                            1 => {
+                                let len = input.u32()? as usize;
+                                let genesis = SegmentGenesis::decode(input.take(len)?)?;
+                                // A live move continues this database's own
+                                // final segment, in another pool of its cell.
+                                if genesis.db != db || feed_key != genesis.feed_key
+                                    || genesis.base.0 > end.0.saturating_add(1)
+                                    || to.1 != db.db || to.0 == db.pool || root.is_some() {
+                                    return None;
+                                }
+                                Some(Box::new(genesis))
+                            }
+                            _ => return None,
+                        };
+                        EndCause::Moved { to, last }
+                    }
                     2 => EndCause::Lost {
                         successor: match input.u8()? {
                             0 => None,
@@ -564,9 +596,14 @@ pub enum Next {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ending {
-    /// A pool move. From `Hot`, `checkpoint` is required and must be exact at
-    /// `E`; the head's `root` is the bytes its verification fetched. From
-    /// `Cold` it must be `None`, and the cold root and basis carry over.
+    /// A pool move. From `Hot` with a `checkpoint`, it must be exact at `E`;
+    /// the head's `root` is the bytes its verification fetched. From `Hot`
+    /// without one it is the R88 live move: only to `(the sealer's own pool,
+    /// the same database)` in another pool of the same storage domain; the
+    /// head ends rootless at the fenced `E` with `EndCause::Moved { last }`,
+    /// and [`crate::Heads`]' adopter continues that segment
+    /// (`Log::take_over`). From `Cold` it must be `None`, and the cold root
+    /// and basis carry over.
     Moved {
         to: (PoolId, DbId),
         checkpoint: Option<Checkpoint>,

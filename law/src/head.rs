@@ -13,6 +13,7 @@
 //! | --- | --- |
 //! | Seal table (§3.1 to §3.3) | [`transition`] |
 //! | A given cut against the recovered end (Park, Moved from Hot) | `cut_at_end` |
+//! | R88 live move: `Moved` from Hot without a checkpoint ends at the recovered end | `transition` |
 //! | `base = end + 1` inside the position space | `install_at` |
 //! | TERM-v1: the exact end | `terminal_end` |
 //! | Split: the exact end with a distinct ending kind | `split_end` |
@@ -59,6 +60,7 @@ pub enum HeadShape {
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub enum EndingShape {
     /// `checkpoint`: the given checkpoint's cut, already verified by the caller.
+    /// `None` from `Hot` is the R88 live move: fence, then end at `E`.
     Moved { checkpoint: Option<Cut> },
     /// `evidence_covers`: `LossEvidence::covers` over the hot segment's members.
     Lost { evidence_covers: bool },
@@ -255,8 +257,6 @@ fn reroot(cold: u64, checkpointed: bool, through: u64, leaves: u64, fold_matches
                 _ => out == Err::<Transition, Refusal>(Refusal::Inconsistent),
             },
             NextShape::Reroot { .. } => out == Err::<Transition, Refusal>(Refusal::InvalidBasis),
-            NextShape::End(EndingShape::Moved { checkpoint: None }) =>
-                out == Err::<Transition, Refusal>(Refusal::InvalidBasis),
             NextShape::End(EndingShape::Lost { evidence_covers }) => if !evidence_covers {
                 out == Err::<Transition, Refusal>(Refusal::UnprovenLoss)
             } else {
@@ -307,6 +307,9 @@ fn reroot(cold: u64, checkpointed: bool, through: u64, leaves: u64, fold_matches
                     } else {
                         out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Moved, end: e.through })
                     },
+                    // R88 live move: rootless, at the recovered end.
+                    NextShape::End(EndingShape::Moved { checkpoint: None }) =>
+                        out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Moved, end: e.through }),
                     NextShape::End(EndingShape::Terminal { expected_end }) => if expected_end != e.through {
                         out == Err::<Transition, Refusal>(Refusal::EndMismatch { actual: e.through })
                     } else {
@@ -378,7 +381,6 @@ pub fn transition(head: HeadShape, next: NextShape, recovered: Recovered) -> Res
             },
             // Refusals that need no `E` come before the fence (§3.4).
             NextShape::Reroot { .. } => Err(Refusal::InvalidBasis),
-            NextShape::End(EndingShape::Moved { checkpoint: None }) => Err(Refusal::InvalidBasis),
             NextShape::End(EndingShape::Lost { evidence_covers }) => {
                 if !evidence_covers {
                     Err(Refusal::UnprovenLoss)
@@ -415,6 +417,11 @@ pub fn transition(head: HeadShape, next: NextShape, recovered: Recovered) -> Res
                         Ok(()) => Ok(Transition::End { kind: EndKind::Moved, end: e.through }),
                         Err(refusal) => Err(refusal),
                     },
+                    // R88 live move: the head ends rootless at the recovered
+                    // end, and the adopting pool continues the fenced segment.
+                    NextShape::End(EndingShape::Moved { checkpoint: None }) => {
+                        Ok(Transition::End { kind: EndKind::Moved, end: e.through })
+                    }
                     NextShape::End(EndingShape::Terminal { expected_end }) => terminal_end(expected_end, e.through),
                     _ => Err(Refusal::InvalidBasis),
                 },
@@ -565,8 +572,9 @@ mod tests {
             // §3.2, in order.
             (hot, reroot_to(E + 1, 1, true), Recovered::NotRun, Err(R::InvalidBasis)),
             (hot, reroot_to(E + 1, 1, true), fenced(), Err(R::InvalidBasis)),
-            (hot, moved(None), Recovered::NotRun, Err(R::InvalidBasis)),
-            (hot, moved(None), fenced(), Err(R::InvalidBasis)),
+            (hot, moved(None), Recovered::NotRun, Ok(X::Fence)),
+            (hot, moved(None), Recovered::NoQuorum, Err(R::Unreachable)),
+            (hot, moved(None), fenced(), Ok(X::End { kind: EndKind::Moved, end: E })),
             (hot, lost(false), Recovered::NotRun, Err(R::UnprovenLoss)),
             (hot, lost(false), Recovered::NoQuorum, Err(R::UnprovenLoss)),
             (hot, NextShape::Hot { handover: None }, Recovered::NotRun, Ok(X::Fence)),
@@ -676,7 +684,8 @@ mod tests {
             transition(HeadShape::Hot, reroot_to(E + 1, 1, true), Recovered::NotRun),
             Err(Refusal::InvalidBasis)
         );
-        assert_eq!(transition(HeadShape::Hot, moved(None), Recovered::NotRun), Err(Refusal::InvalidBasis));
+        // R88: a live move fences like any other ending.
+        assert_eq!(transition(HeadShape::Hot, moved(None), Recovered::NotRun), Ok(Transition::Fence));
         assert_eq!(transition(HeadShape::Hot, lost(false), Recovered::NotRun), Err(Refusal::UnprovenLoss));
         // A seal that isn't refused early asks for a fence. Annex writes
         // preserve the head and skip the fence entirely.
@@ -685,7 +694,6 @@ mod tests {
                 next,
                 NextShape::SetAnnex
                     | NextShape::Reroot { .. }
-                    | NextShape::End(EndingShape::Moved { checkpoint: None })
                     | NextShape::End(EndingShape::Lost { evidence_covers: false })
             );
             let out = transition(HeadShape::Hot, next, Recovered::NotRun);

@@ -602,6 +602,7 @@ fn head_records_round_trip_every_end_cause() {
             Some(Bytes::from_static(b"r")),
             EndCause::Moved {
                 to: (PoolId::new("q").unwrap(), DbId(3)),
+                last: None,
             },
         ),
         end(None, EndCause::Lost { successor: None }),
@@ -628,6 +629,23 @@ fn head_records_round_trip_every_end_cause() {
     ];
     for record in &records {
         assert_eq!(HeadRecord::decode(&record.bytes()), Some(record.clone()));
+    }
+
+    // R88 live move: a rootless `Moved` carrying its fenced final segment
+    // round-trips only to the same database in another pool of the cell.
+    let other_pool = PoolId::new("q").unwrap();
+    assert_ne!(other_pool, g.db.pool);
+    let live = |root: Option<Bytes>, to: (PoolId, DbId), last: SegmentGenesis| {
+        end(root, EndCause::Moved { to, last: Some(Box::new(last)) })
+    };
+    let moved = live(None, (other_pool.clone(), g.db.db), g.clone());
+    assert_eq!(HeadRecord::decode(&moved.bytes()), Some(moved.clone()));
+    for (bad, why) in [
+        (live(None, (other_pool.clone(), DbId(g.db.db.0 + 1)), g.clone()), "another database"),
+        (live(None, (g.db.pool.clone(), g.db.db), g.clone()), "its own pool"),
+        (live(Some(Bytes::from_static(b"r")), (other_pool.clone(), g.db.db), g.clone()), "a root"),
+    ] {
+        assert_eq!(HeadRecord::decode(&bad.bytes()), None, "a live move to {why}");
     }
 
     // A memo one byte over the limit: the u16 length before the memo, then
@@ -822,6 +840,7 @@ fn an_end_cause_disagreeing_with_its_basis_is_refused() {
         },
         EndCause::Moved {
             to: (PoolId::new("q").unwrap(), DbId(3)),
+            last: None,
         },
         EndCause::Split {
             successors: vec![(

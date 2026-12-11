@@ -408,8 +408,8 @@ One register object per database at `head/<pool>/<hh>/<db>` holds a
 - `Head::Hot { segment, writer, genesis }`
 - `Head::Cold { root, through, chain, basis, last_masking }`
 - `Head::End { end, root, chain, basis, cause, last_masking }`, where
-  `cause: EndCause = Moved { to } | Lost { successor } | Terminal { last, memo } | Split { successors }`
-  (§9.2)
+  `cause: EndCause = Moved { to, last } | Lost { successor } | Terminal { last, memo } | Split { successors }`
+  (§9.2; `Moved.last` is the fenced final segment of an R88 live move)
 
 The state's encoding is followed by a big-endian `u32` length and the opaque
 host-owned annex bytes. The annex may carry at most `MAX_HEAD_ANNEX = 256`
@@ -435,8 +435,15 @@ Transitions (§9 states the rules; API-v1.md §3 the full table):
     `E`, installing `RootBasis::Checkpoint(Sealed)`.
   - `Next::Reroot { root, through, chain, leaves, last_masking }`: Cold→Cold,
     `RootBasis::fold` (at least one leaf).
-  - `Next::End(Ending::Moved { to, checkpoint })`: a pool move; from Hot it needs
-    a checkpoint exact at `E`, from Cold none (the cold root carries over).
+  - `Next::End(Ending::Moved { to, checkpoint })`: a pool move; from Hot with a
+    checkpoint exact at `E`, from Cold with none (the cold root carries over).
+    From Hot with none it is the R88 live move: only by a node of `to.0`, another
+    pool of the head's cell and storage domain, for the same database; the head
+    ends rootless at the fenced `E` with `EndCause::Moved { last }`, and
+    `Log::take_over` creates the adopter's head `Hot` at the next version, its
+    first segment continuing the fenced one (API-v1 §3.6). Another pool of the
+    domain may otherwise only end a head (`Terminal`, `Lost`); every other
+    foreign seal is `NotInScope`.
   - `Next::End(Ending::Lost { evidence, durable, successor })`: declared loss,
     only from Hot when the fence reaches no quorum; `LossEvidence` must cover
     `> MEMBERS - QUORUM` distinct keepers of the hot segment; `durable` is the
