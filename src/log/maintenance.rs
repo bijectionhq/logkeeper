@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use logkeeper_contract::{
-    BoxFuture, Checkpoint, CheckpointEvidence, DbRef, DurablePoint, FenceCertificate, Head,
+    BoxFuture, Checkpoint, CheckpointEvidence, DbRef, DurablePoint, EndCause, FenceCertificate, Head,
     HeadVersion, ListedSegmentKey, Lsn, Maintenance, Predecessor, QUORUM, Refusal, RootBasis,
     SegmentId, SegmentRef, UnknownCause, WriteError, WriteResult, admit_drop,
 };
@@ -267,11 +267,30 @@ impl Log {
     /// Drop path for an orphaned `K_S` of `db` after a later winning CAS
     /// installed segment `n`: verifies `orphan` is strictly not in the current
     /// head chain and `orphan.genesis.base <= current.genesis.base`, then
-    /// deletes `K_S` (failing closed on key-home error).
+    /// deletes `K_S` (failing closed on key-home error). R88: when `db`'s head
+    /// ended in a `Moved` edge of the same database, the current head chain is
+    /// the one at the edge's target pool, so a moved predecessor's key is never
+    /// an orphan.
     pub async fn drop_orphan_key(&self, orphan: &SegmentRef) -> WriteResult<()> {
         let db = orphan.db();
         self.scoped_segment(orphan)?;
-        let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
+        let mut head = self.head(db).await?.ok_or(Refusal::NotFound)?;
+        let moved_to = match &head.value {
+            Head::End {
+                cause: EndCause::Moved { to, .. },
+                ..
+            } if to.1 == db.db => Some(DbRef {
+                cell: db.cell.clone(),
+                pool: to.0.clone(),
+                db: to.1,
+            }),
+            _ => None,
+        };
+        if let Some(target) = moved_to {
+            head = self.head(&target).await?.ok_or(Refusal::Needed {
+                through: orphan.genesis.predecessor_end(),
+            })?;
+        }
         let Head::Hot { genesis, .. } = head.value else {
             return Err(Refusal::Needed {
                 through: orphan.genesis.predecessor_end(),
@@ -287,7 +306,12 @@ impl Log {
         }
         let mut cursor = current;
         loop {
-            if cursor.id == orphan.id {
+            // KS-ORPHAN-v1: no head, root or checkpoint the chain reaches may
+            // name a deleted key; a moved or parked predecessor is named by the
+            // checkpoint its successor woke from.
+            let mut named = HashSet::new();
+            name_checkpoints(&cursor.genesis.predecessor, &mut named);
+            if cursor.id == orphan.id || named.contains(&orphan.id) {
                 return Err(Refusal::Needed {
                     through: orphan.genesis.predecessor_end(),
                 }

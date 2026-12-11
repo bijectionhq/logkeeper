@@ -7,6 +7,7 @@ mod advances;
 mod annex;
 mod append_and_outcome;
 mod checkpoint;
+mod cross_pool_gc;
 mod declared_loss;
 mod drop_and_keys;
 mod expiry;

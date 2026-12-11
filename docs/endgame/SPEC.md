@@ -118,10 +118,25 @@ segment compare the full `DbRef`. Its guarantees:
   - **Who may drop:** the successor writer, the parker, or the drop timer, each
     holding the covering `Checkpoint`.
   - `drop_segment(segment, coverage: &Checkpoint)` runs `admit_drop`:
-    1. Verifies `coverage.db == *segment.db()` and `coverage.verify(verifier, fetch)`.
-    2. Verifies `segment` is not the active head segment and is fenced at a quorum.
-    3. Verifies `coverage.through >= E(S)` (`drop_admitted`), else refuses
+    1. Verifies the coverage names the segment's database
+       (`law::drop_coverage_admitted`): `coverage.db == *segment.db()`, or,
+       only along a `Moved` edge recorded in the segment's ended head
+       (`End { cause: Moved { to } }`, `to.1 == db.db`), the same database at
+       `(cell, to.0, to.1)` with a segment of the same storage domain (R88).
+       Then `coverage.verify(verifier, fetch)`.
+    2. Verifies `segment` is not the active head segment and is fenced at a
+       quorum. The active chain is the segment's own Hot head, or the Hot head
+       its `Moved` edge leads to in another pool of the domain; a recorded end
+       found there is `E(S)`.
+    3. For a database ended by a split from Hot, every successor head (any
+       pool) must release the parent (`law::split_successor_releases`): read,
+       naming no checkpoint of the parent's database, and resting on a
+       verified checkpoint of its own. Else, or when a successor head is unborn
+       or unreadable, refuses `Needed { through: end }` (fail closed).
+    4. Verifies `coverage.through >= E(S)` (`drop_admitted`), else refuses
        `WriteError::Definite(Refusal::Needed { through: E(S) })`.
+  - A node of any pool of the segment's domain may drop it (`Drop` is a
+    domain verb, R88); its `K_S` delete is pool-free.
   - On refusal, `K_S` is untouched.
   - **Fail-closed:** on admission, `drop_segment` **deletes `K_S` first**
     (permanent tombstone in both key-home buckets). If deleting `K_S` fails,

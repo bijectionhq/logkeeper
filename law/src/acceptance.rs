@@ -343,6 +343,38 @@ pub fn drop_end(recorded_end: Option<u64>, sealed_through: Option<u64>, queried_
     }
 }
 
+/// R88 GC, cross-pool coverage: a checkpoint may cover a drop of segment
+/// `S` iff it names `S`'s own database reference (`same_ref`, the pool
+/// included), or, only along a `Moved` edge recorded in `S`'s ended head
+/// (`along_moved`: the checkpoint names the edge's target `(pool, db)`), the
+/// same database (`same_database`: cell and id) in `S`'s storage domain
+/// (`same_domain`). Any other pool, database or domain never covers.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (same_ref || (along_moved && same_database && same_domain))
+))]
+pub fn drop_coverage_admitted(
+    same_ref: bool,
+    along_moved: bool,
+    same_database: bool,
+    same_domain: bool,
+) -> bool {
+    same_ref || (along_moved && same_database && same_domain)
+}
+
+/// R88 GC, split retention: a successor of a split sealed from Hot releases
+/// the parent's final segment (and every segment below it) only once its
+/// head was read (`read`: an unreadable or unborn successor head fails
+/// closed), names no checkpoint of the parent's database (`names_parent`),
+/// and rests on a verified checkpoint of its own database (`own_basis`: it
+/// re-rooted onto its own durable state). The parent's segments may be
+/// dropped only when every successor releases them.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (read && !names_parent && own_basis)
+))]
+pub fn split_successor_releases(read: bool, names_parent: bool, own_basis: bool) -> bool {
+    read && !names_parent && own_basis
+}
+
 // ---- Roll ------------------------------------------------------------------
 
 /// SPEC §1, segment rolling: a segment open for `age_ns` with `records`
@@ -651,6 +683,39 @@ mod tests {
         let at_start = fence_end(&members, &[10], &[4], &[base], &[true], 4, &base, 2).unwrap();
         assert_eq!((at_start.end, at_start.at, at_start.quorum), (4, None, false));
         assert!(fence_end(&members, &[10], &[4], &[a], &[true], 4, &base, 2).is_none());
+    }
+
+    #[test]
+    /// R88 test 10 (law): only the segment's own reference, or the same
+    /// database in the same domain along a recorded `Moved` edge, covers.
+    fn drop_coverage_follows_only_a_recorded_move_in_the_domain() {
+        for same_ref in [false, true] {
+            for along in [false, true] {
+                for database in [false, true] {
+                    for domain in [false, true] {
+                        assert_eq!(
+                            drop_coverage_admitted(same_ref, along, database, domain),
+                            same_ref || (along && database && domain)
+                        );
+                    }
+                }
+            }
+        }
+        assert!(drop_coverage_admitted(true, false, false, false));
+        assert!(drop_coverage_admitted(false, true, true, true));
+        assert!(!drop_coverage_admitted(false, false, true, true), "no recorded edge");
+        assert!(!drop_coverage_admitted(false, true, false, true), "another database");
+        assert!(!drop_coverage_admitted(false, true, true, false), "another domain");
+    }
+
+    #[test]
+    /// R88 test 11 (law): a split successor releases the parent only once
+    /// read, re-rooted on its own checkpoint, and naming none of the parent's.
+    fn a_split_successor_releases_the_parent_only_once_rerooted() {
+        assert!(split_successor_releases(true, false, true));
+        assert!(!split_successor_releases(false, false, true), "unreadable fails closed");
+        assert!(!split_successor_releases(true, true, true), "still names the parent");
+        assert!(!split_successor_releases(true, false, false), "not re-rooted yet");
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::advances::{AdvanceStream, FeedKeyRange, HeldAdvance, OwnerCursor, Own
 use crate::api::{
     BoxFuture, Feed, Fresh, Page, Pending, Query, RecoveryBound, Witnessed,
 };
-use crate::basis::{Predecessor, RootFetch};
+use crate::basis::{DurablePoint, Predecessor, RootBasis, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence};
 use crate::error::{ReadResult, Refusal, WriteError, WriteResult};
 use crate::genesis::SegmentRef;
@@ -511,6 +511,20 @@ pub async fn feed_via(
 /// The full async drop guard (`IDEAL.md` §0.1, §0.2) used by
 /// [`Maintenance::drop_segment`]: confirms `segment` is fenced and not the
 /// active head, determines `E(S)`, and checks the verified checkpoint covers it.
+///
+/// R88, across pools of one storage domain:
+/// - **Moved edge.** When `S`'s head is `End { cause: Moved { to } }` for the
+///   same database id, the head at `to` (any pool of the domain) is walked
+///   for `S` exactly as `S`'s own Hot head would be, and a checkpoint of the
+///   database at `to` covers `S` ([`law::drop_coverage_admitted`]): same cell
+///   and id, pool `to.0`, the same storage domain, `through >= E(S)`. No other
+///   pool, database or domain covers. An unreadable target head fails closed.
+/// - **Split from Hot.** The parent's final segment and every segment below
+///   it stay until every successor head, in whatever pool, was read, names no
+///   checkpoint of the parent's database, and rests on a verified checkpoint
+///   of its own ([`law::split_successor_releases`]). An unborn or unreadable
+///   successor head, or a successor chain that cannot be walked, keeps them
+///   (`Needed` through the parent's end).
 pub async fn admit_drop(
     heads: &(impl HeadReads + ?Sized),
     segments: &(impl SegmentReads + ?Sized),
@@ -520,14 +534,51 @@ pub async fn admit_drop(
     fetch: &dyn RootFetch,
 ) -> ReadResult<()> {
     let db = segment.db();
-    if coverage.db != *db {
+    // Another database never covers: refused before any read.
+    if !coverage.db.same_database(db) {
+        return Err(Refusal::InvalidBasis);
+    }
+    let head = heads.head(db).await?.ok_or(Refusal::NotFound)?;
+    // The recorded `Moved` edge of the same database, if `S`'s head ended in one.
+    let moved_to = match &head.value {
+        Head::End {
+            cause: EndCause::Moved { to, .. },
+            ..
+        } if to.1 == db.db => Some(DbRef {
+            cell: db.cell.clone(),
+            pool: to.0.clone(),
+            db: to.1,
+        }),
+        _ => None,
+    };
+    let along_moved = moved_to.as_ref() == Some(&coverage.db);
+    if !law::drop_coverage_admitted(
+        coverage.db == *db,
+        along_moved,
+        coverage.db.same_database(db),
+        coverage.genesis().domain == segment.genesis.domain,
+    ) {
         return Err(Refusal::InvalidBasis);
     }
     coverage.verify(verifier, fetch)?;
-    let head = heads.head(db).await?.ok_or(Refusal::NotFound)?;
+    // The Hot head whose chain may still name `S`: `S`'s own, or the one at
+    // the end of its `Moved` edge.
+    let walk_from = match &head.value {
+        Head::Hot { genesis, .. } => Some(genesis.clone()),
+        _ => match &moved_to {
+            Some(to) => match heads.head(to).await? {
+                Some(Versioned {
+                    value: Head::Hot { genesis, .. },
+                    ..
+                }) => Some(genesis),
+                _ => None,
+            },
+            None => None,
+        },
+    };
     let mut recorded_end = None;
-    if let Head::Hot { genesis, .. } = &head.value {
-        let mut current = SegmentRef::new(genesis.clone());
+    if let Some(genesis) = walk_from {
+        let mut current = SegmentRef::new(genesis);
         loop {
             if current.id == segment.id {
                 return Err(Refusal::Needed {
@@ -550,6 +601,20 @@ pub async fn admit_drop(
             }
         }
     }
+    // A split from Hot (rootless, its final segment in the sealed checkpoint).
+    if let Head::End {
+        end,
+        cause: EndCause::Split { successors },
+        ..
+    } = &head.value
+        && head.value.split_segment().is_some()
+    {
+        for (successor, _) in successors {
+            if !successor_releases_parent(heads, segments, successor, db, verifier).await {
+                return Err(Refusal::Needed { through: *end });
+            }
+        }
+    }
     let query = segments.query(segment).await?;
     if !query.fenced {
         return Err(Refusal::NotFenced);
@@ -568,4 +633,88 @@ pub async fn admit_drop(
         return Err(Refusal::Needed { through: end });
     }
     Ok(())
+}
+
+/// Whether the split successor `successor` releases its parent `parent`'s
+/// segments ([`law::split_successor_releases`]): its head is read, it names
+/// no checkpoint of the parent's database, and it rests on a checkpoint of
+/// its own database whose evidence verifies. A Hot successor's chain is
+/// walked to its first checkpoint or root; a walk that cannot finish keeps
+/// the parent (fail closed).
+async fn successor_releases_parent(
+    heads: &(impl HeadReads + ?Sized),
+    segments: &(impl SegmentReads + ?Sized),
+    successor: &DbRef,
+    parent: &DbRef,
+    verifier: &dyn IdentityVerifier,
+) -> bool {
+    let head = match heads.head(successor).await {
+        Ok(Some(head)) => head,
+        // Unborn, unreadable or out of scope: it may still read the parent.
+        Ok(None) | Err(_) => return law::split_successor_releases(false, false, false),
+    };
+    let mut named: Vec<Checkpoint> = Vec::new();
+    let read = match head.value {
+        Head::Cold(image) => {
+            basis_checkpoints(&image.basis, &mut named);
+            true
+        }
+        Head::End { basis, .. } => {
+            basis_checkpoints(&basis, &mut named);
+            true
+        }
+        Head::Hot { genesis, .. } => {
+            let mut current = SegmentRef::new(genesis);
+            loop {
+                predecessor_checkpoints(&current.genesis.predecessor, &mut named);
+                match &current.genesis.predecessor {
+                    Predecessor::Segment { .. } => match segments.predecessor(&current).await {
+                        Ok(Some(older)) => current = older,
+                        // A dropped or unreachable predecessor: the rest of
+                        // the chain is not seen, so it may still name the parent.
+                        Ok(None) | Err(_) => break false,
+                    },
+                    Predecessor::Empty | Predecessor::Checkpoint(_) | Predecessor::Root { .. } => {
+                        break true;
+                    }
+                }
+            }
+        }
+    };
+    let names_parent = named.iter().any(|cp| cp.db.same_database(parent));
+    let own_basis = named
+        .iter()
+        .any(|cp| cp.db.same_database(successor) && cp.verify_evidence(verifier).is_ok());
+    law::split_successor_releases(read, names_parent, own_basis)
+}
+
+/// Every checkpoint a root basis carries: its own, a fork's parent, a
+/// re-root's `prev`, a loss's durable point.
+fn basis_checkpoints(basis: &RootBasis, out: &mut Vec<Checkpoint>) {
+    match basis {
+        RootBasis::Empty => {}
+        RootBasis::Checkpoint(cp) => out.push((**cp).clone()),
+        RootBasis::Fork { parent, .. } => out.push((**parent).clone()),
+        RootBasis::Reroot { prev, .. } => out.push((**prev).clone()),
+        RootBasis::Lost { durable, .. } => match durable {
+            DurablePoint::Empty => {}
+            DurablePoint::Fork { parent, .. } => out.push((**parent).clone()),
+            DurablePoint::Checkpoint(cp) => out.push((**cp).clone()),
+        },
+    }
+}
+
+/// Every checkpoint a segment's predecessor carries: a wake's, a handover's,
+/// or those of a root's basis.
+fn predecessor_checkpoints(predecessor: &Predecessor, out: &mut Vec<Checkpoint>) {
+    match predecessor {
+        Predecessor::Empty => {}
+        Predecessor::Checkpoint(cp) => out.push((**cp).clone()),
+        Predecessor::Segment { checkpoint, .. } => {
+            if let Some(cp) = checkpoint {
+                out.push((**cp).clone());
+            }
+        }
+        Predecessor::Root { basis, .. } => basis_checkpoints(basis, out),
+    }
 }
