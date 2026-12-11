@@ -7,11 +7,10 @@ use logkeeper_proto::{Event, SegRefusal, seal_verifies, wire};
 use crate::advances::{AdvanceFeed, ShardKey, advance_seal, scope_of};
 use crate::core::Segments;
 
-const SEGMENT: u8 = 0;
-const LEGACY_NOTE_OR_SEGMENT: u8 = 1;
-const FORGET: u8 = 2;
-const ADVANCE: u8 = 3;
-const NOTE: u8 = 4;
+const SEGMENT: u8 = 0x10;
+const ADVANCE: u8 = 0x11;
+const NOTE: u8 = 0x12;
+const FORGET: u8 = 0x13;
 
 /// Segment slots and their feed share one durable publication boundary.
 pub(super) struct Published {
@@ -139,16 +138,6 @@ impl Change {
         match kind {
             SEGMENT => Self::decode_segment(body),
             NOTE => Self::decode_note(body),
-            LEGACY_NOTE_OR_SEGMENT => {
-                // Earlier writers used one byte for both the event codec
-                // version and the Note discriminator. Read an old frame
-                // only when exactly one complete interpretation is valid.
-                match (Self::decode_segment(bytes), Self::decode_note(body)) {
-                    (Some(event), None) => Some(event),
-                    (None, Some(note)) => Some(note),
-                    _ => None,
-                }
-            }
             FORGET => {
                 let (id, rest) = body.split_at_checked(16)?;
                 let id = SegmentId(u128::from_be_bytes(id.try_into().ok()?));

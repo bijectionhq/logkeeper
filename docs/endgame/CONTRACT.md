@@ -461,7 +461,7 @@ eligible owners establish that the required replay position has expired.
 | Sealed record and associated data | `masking u8 ‖ nonce ‖ ciphertext ‖ tag`. The associated data starts with `"logkeeper/payload/v2\0"`. | [Payload sealing](../../contract/src/keys.rs) |
 | TLS ALPN | `logkeeper/kernel/3` | [Transport framing](../../net/src/kwire.rs) |
 | Segment requests and replies | `wire::VERSION = 0xDB` | [Wire](../../proto/src/wire.rs) |
-| Keeper store and WAL events | `wire::STORE_VERSION = 1` follows each seven-byte keeper file kind and prefixes each event body. | [Keeper store](../../keeper/src/store/format.rs) and [wire](../../proto/src/wire.rs) |
+| Keeper store and WAL events | `wire::STORE_VERSION = 2` follows each seven-byte keeper file kind and prefixes each event body. WAL frames distinguish segment, advance, note and forget records by kind. | [Keeper store](../../keeper/src/store/format.rs), [WAL record kinds](../../keeper/src/store/change.rs) and [wire](../../proto/src/wire.rs) |
 | Placement hint and trie summary | `"logkeeper/keeper-hint/v7\0"` and `"logkeeper/hint-bucket/v1\0"` | [Hint](../../proto/src/hint.rs) |
 | Directory delta, head and lease | `LKVIEW03`, `LKVHEAD3` and `LKLEASE2` | [View codec](../../proto/src/directory/view/codec.rs) and [lease](../../proto/src/directory/view_lease.rs) |
 | Key-home envelopes and keyring | `RKH1` live envelope, `RKX1` tombstone, `KEYRING_FORMAT = 3` | [Key home](../../keyhome/src/home.rs) and [keyring](../../keyhome/src/keyring/format.rs) |

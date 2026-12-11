@@ -17,7 +17,7 @@ use super::format::{Frame, corrupt, ensure_dir, frame, publish, read_frame, requ
 
 use super::source_routes::{Bounds, SourceRoutes, stream_digest};
 
-const HEAD_TAG: &[u8; 8] = &super::format::store_magic(b"LKSRC::");
+const SOURCE_HEAD_MAGIC: &[u8; 8] = &super::format::store_magic(b"LKSRC::");
 const PAGE_TAG: &[u8; 8] = &super::format::store_magic(b"LKSRP::");
 type CheckAssignment<'a> = dyn Fn() -> io::Result<()> + 'a;
 
@@ -517,7 +517,7 @@ impl StreamWal<'_> {
     }
 
     fn head(&self) -> io::Result<Head> {
-        let Some(bytes) = self.load(&self.head_name(), HEAD_TAG)? else {
+        let Some(bytes) = self.load(&self.head_name(), SOURCE_HEAD_MAGIC)? else {
             (self.check)()?;
             return Ok(Head {
                 offset: self.bounds.after,
@@ -573,7 +573,7 @@ impl StreamWal<'_> {
         .into_iter()
         .flat_map(u64::to_be_bytes)
         .collect();
-        self.save(&self.head_name(), HEAD_TAG, &bytes)
+        self.save(&self.head_name(), SOURCE_HEAD_MAGIC, &bytes)
     }
 
     fn assignment(&self, sequence: u64) -> io::Result<Assignment> {

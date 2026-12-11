@@ -42,4 +42,4 @@ mod tests;
 pub const VERSION: u8 = 0xDB;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
-pub const STORE_VERSION: u8 = 1;
+pub const STORE_VERSION: u8 = 2;
