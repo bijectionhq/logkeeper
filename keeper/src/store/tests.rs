@@ -2307,7 +2307,8 @@ fn reopen_refuses_a_checkpoint_with_a_mismatching_tip_root() {
         .join("slots")
         .join(format!("{:032x}.snap", g.id().0));
     let image = std::fs::read(&path).unwrap();
-    let mut frames = &image[9..]; // Skip slot magic and wire version.
+    let magic = format::store_magic(b"LKSLOT:");
+    let mut frames = image.strip_prefix(&magic).unwrap();
     format::required_frame(&mut frames).unwrap(); // Slot header.
     format::required_frame(&mut frames).unwrap(); // Genesis.
     let mut damaged = image[..image.len() - frames.len()].to_vec();

@@ -21,8 +21,14 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     tokio::time::sleep(EXPIRY + Q).await;
+    let port = world.keepers.port(key(1), NodeId(1), cell(), pool());
     for keeper in members(&segment) {
-        let state = world.keepers.state(keeper, segment.id).unwrap();
+        let Ok(SegReply::State(state)) = port.call(
+            keeper,
+            SegRequest::Query { segment: segment.id },
+        ).await else {
+            panic!("expected a keeper state after expiry");
+        };
         assert!(state.is_fenced() && state.accepted == segment.genesis.predecessor_end());
     }
     assert_eq!(
@@ -43,7 +49,6 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
         Ok(Lsn(1))
     );
     // A late genesis for the expired id is refused.
-    let port = world.keepers.port(key(1), NodeId(1), cell(), pool());
     assert_eq!(
         port.call(
             members(&segment)[0],

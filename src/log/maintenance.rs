@@ -146,13 +146,18 @@ impl Log {
         // lagging minority keeper that missed the earlier fence gets fenced and
         // dropped as best-effort hygiene — never return `NotFenced` after `K_S`
         // is already gone (`IDEAL.md` §0.1).
-        let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
-            self.call(
-                m.keeper,
-                SegRequest::Drop {
-                    segment: segment.id,
-                },
-            )
+        futures::future::join_all(segment.genesis.members.iter().map(|member| async {
+            let segment = segment.id;
+            let keeper = member.keeper;
+            if matches!(
+                self.call(keeper, SegRequest::Drop { segment }).await,
+                Ok(SegReply::Refused(SegRefusal::NotFenced))
+            ) && matches!(
+                self.call(keeper, SegRequest::Fence { segment }).await,
+                Ok(SegReply::State(state)) if state.is_fenced()
+            ) {
+                let _ = self.call(keeper, SegRequest::Drop { segment }).await;
+            }
         }))
         .await;
         Ok(())
