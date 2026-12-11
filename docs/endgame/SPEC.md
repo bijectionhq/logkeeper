@@ -228,7 +228,11 @@ node of another data pool of the cell whose certificate names the domain the
 owner has learned for the fed pool, only from an own-pool certificate or an
 applied forwarded genesis; an unknown or conflicting binding is refused
 `NotInScope` (fail closed), and a client checks that every page entry names
-its own domain. The writer key authorizes only
+its own domain. The binding is durable and create-only
+(`advance-owner/pool-domains`): written before a cross-pool read relies on
+it and restored before the owner serves, so `NotInScope` is never an
+artifact of a keeper restart; a conflict is recorded and survives restarts
+too, and stored records that disagree restore as a conflict. The writer key authorizes only
 under a certificate in its own-pool scope: the right key under a certificate
 of another cell, domain or pool (a reissue, say) is refused `NotInScope` on
 every request, Append, Fence and Repair included. Fence replies verify only under a

@@ -1,4 +1,5 @@
 mod codec;
+mod domains;
 mod holds;
 mod incoming;
 mod traffic;
@@ -466,6 +467,7 @@ mod tests {
 
     use crate::core::TestWriter;
 
+    mod domains;
     mod held;
     mod ranges;
 

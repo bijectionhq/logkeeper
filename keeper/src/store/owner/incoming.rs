@@ -13,6 +13,7 @@ use logkeeper_contract::{
 use logkeeper_proto::{OwnerHold, OwnerMutation, SegRefusal, SegReply, ViewSnapshot};
 use parking_lot::Mutex;
 
+use super::domains::{PoolDomain, PoolDomains};
 use super::holds::{AdvanceWake, Holds, MAX_HELD_ADVANCES, Refused};
 use super::{OwnerJournal, codec, traffic::Traffic, views::Views};
 use crate::advances::RETENTION_US;
@@ -20,16 +21,6 @@ use crate::store::{durability::sync_directory, format::ensure_dir};
 
 const MAINTENANCE_BATCH: usize = 16;
 const MAX_QUEUED_CATCHUPS: usize = 4096;
-
-/// What an owner knows of a data pool's storage domain (R88): learned only
-/// from CA-attested sources, never from a reader. A pool's domain binding is
-/// create-only, so two different observations mean corruption; the pool is
-/// then never read across pools again by this owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PoolDomain {
-    Bound(DomainId),
-    Conflicting,
-}
 
 #[derive(Default)]
 struct Slot {
@@ -160,10 +151,11 @@ pub(in crate::store) struct OwnerJournals {
     maintenance_changed: tokio::sync::Notify,
     /// Each data pool's storage domain (R88), learned from an own-pool
     /// caller's certificate and from forwarded segment geneses (whose domain
-    /// keepers admitted only from a creator certified in it). In memory only:
-    /// after a restart a pool is read across pools again once either source
-    /// shows its domain, and refused (`NotInScope`, fail closed) until then.
-    pool_domains: Mutex<HashMap<Scope, PoolDomain>>,
+    /// keepers admitted only from a creator certified in it). Durable
+    /// (`domains`): written before a cross-pool read relies on it and
+    /// restored before the owner serves, so a restart never turns a binding
+    /// back into `NotInScope`.
+    pool_domains: Mutex<PoolDomains>,
 }
 
 impl OwnerJournals {
@@ -176,6 +168,7 @@ impl OwnerJournals {
         let dir = store.join("advance-owner");
         ensure_dir(&dir)?;
         sync_directory(store)?;
+        let pool_domains = PoolDomains::open(&dir)?;
         Ok(Self {
             dir,
             cell,
@@ -189,24 +182,18 @@ impl OwnerJournals {
             holds: Holds::new(MAX_HELD_ADVANCES),
             advance_work,
             maintenance_changed: tokio::sync::Notify::new(),
-            pool_domains: Mutex::default(),
+            pool_domains: Mutex::new(pool_domains),
         })
     }
 
-    /// Record that the data pool `scope` belongs to `domain`.
+    /// Record, durably, that the data pool `scope` belongs to `domain`. A
+    /// failed write leaves the binding unlearned: cross-pool reads of `scope`
+    /// stay refused (fail closed) until a later observation records it. The
+    /// observation itself (an own-pool read, an applied forward) is
+    /// unaffected.
     fn learn_domain(&self, scope: &Scope, domain: &DomainId) {
-        if scope.pool.is_reserved() {
-            return;
-        }
-        let mut domains = self.pool_domains.lock();
-        match domains.get(scope) {
-            None => {
-                domains.insert(scope.clone(), PoolDomain::Bound(domain.clone()));
-            }
-            Some(PoolDomain::Bound(known)) if known == domain => {}
-            Some(_) => {
-                domains.insert(scope.clone(), PoolDomain::Conflicting);
-            }
+        if let Err(error) = self.pool_domains.lock().learn(scope, domain) {
+            eprintln!("logkeeper keeper: pool domain of {}/{} not recorded: {error}", scope.cell.as_str(), scope.pool.as_str());
         }
     }
 
