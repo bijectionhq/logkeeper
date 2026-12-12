@@ -7,7 +7,7 @@ mod views;
 
 pub use holds::{AdvanceWake, MAX_HELD_ADVANCES};
 pub(super) use incoming::OwnerJournals;
-pub use incoming::{Held, OwnerCatchup};
+pub use incoming::{Held, OwnerCatchup, OwnerFeedDemand};
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};

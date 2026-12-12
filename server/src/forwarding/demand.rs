@@ -7,6 +7,7 @@ use std::{
 };
 
 use logkeeper_contract::{CellId, PoolId, Scope};
+use logkeeper_keeper::OwnerFeedDemand;
 use tokio::{sync::Notify, time::Instant};
 
 use super::pacing::HANDOFF_GRACE;
@@ -44,12 +45,30 @@ impl PoolDemand {
         }))
     }
 
-    pub(crate) fn request(&self, scope: &Scope) {
+    pub(crate) fn observe(&self, signal: OwnerFeedDemand<'_>) {
+        match signal {
+            OwnerFeedDemand::Admitted { scope, .. } => self.note(scope),
+            OwnerFeedDemand::FirstDiscovery { scope, .. } => self.wake(scope, false),
+        }
+    }
+
+    pub(crate) fn note(&self, scope: &Scope) {
+        self.wake(scope, true);
+    }
+
+    fn wake(&self, scope: &Scope, refresh: bool) {
         if scope.cell != self.cell || !self.allowed.contains(&scope.pool) {
             return;
         }
         let mut work = self.work.lock().expect("pool demand");
-        work.last_request.insert(scope.pool.clone(), Instant::now());
+        // Discovery sets a deadline once. Only admitted or durable source
+        // work can extend the deadline while this follower is active.
+        let last = work.last_request.entry(scope.pool.clone());
+        if refresh {
+            last.insert_entry(Instant::now());
+        } else {
+            last.or_insert_with(Instant::now);
+        }
         if work.active.insert(scope.pool.clone()) {
             work.pending.insert(scope.pool.clone(), false);
             self.ready.notify_one();

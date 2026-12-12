@@ -48,7 +48,9 @@ use self::witness::{read_witness, write_witness};
 
 pub use self::advance_error::AdvanceStoreError;
 pub use self::commit::WallClock;
-pub use self::owner::{AdvanceWake, Held, MAX_HELD_ADVANCES, OwnerCatchup, OwnerJournal};
+pub use self::owner::{
+    AdvanceWake, Held, MAX_HELD_ADVANCES, OwnerCatchup, OwnerFeedDemand, OwnerJournal,
+};
 pub use self::source_wal::{
     SourceBackfill, SourceCut, SourcePage, SourcePosition, SourceWatermark,
 };
@@ -107,6 +109,15 @@ impl SegmentStore {
         clock: WallClock,
     ) -> io::Result<Self> {
         Self::open_inner(dir, settings, clock, CommitHooks::default())
+    }
+
+    /// Subscribe to demand from decided owner-feed requests before serving.
+    pub fn with_owner_feed_demand(
+        mut self,
+        observer: impl Fn(OwnerFeedDemand<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        self.owner_journals.observe_demand(Box::new(observer));
+        self
     }
 
     fn open_inner(

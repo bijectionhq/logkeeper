@@ -27,9 +27,9 @@ pub use crate::core::{DEFAULT_EXPIRY_MS, Segments};
 pub use advances::{OutboxAdvance, OutboxPosition, OutboxRead, OwnerStream};
 pub use identity::KeeperIdentity;
 pub use store::{
-    AdvanceStoreError, AdvanceWake, Held, MAX_HELD_ADVANCES, OwnerCatchup, OwnerJournal,
-    SegmentStore, SourceBackfill, SourceCut, SourcePage, SourcePosition, SourceWatermark,
-    StoreSettings, WallClock, wall_us,
+    AdvanceStoreError, AdvanceWake, Held, MAX_HELD_ADVANCES, OwnerCatchup, OwnerFeedDemand,
+    OwnerJournal, SegmentStore, SourceBackfill, SourceCut, SourcePage, SourcePosition,
+    SourceWatermark, StoreSettings, WallClock, wall_us,
 };
 pub use witness::WitnessSigner;
 

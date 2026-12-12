@@ -75,7 +75,7 @@ impl Membership {
         for pool in this.demand.configured() {
             let scope = this.scope(pool.clone());
             if store.has_source_work(&scope) {
-                this.demand.request(&scope);
+                this.demand.note(&scope);
             } else if store.recorded_source_lease(&scope)?.is_some() {
                 this.demand.recover(scope.pool.clone());
             }

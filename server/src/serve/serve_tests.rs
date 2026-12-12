@@ -343,10 +343,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
                 }
             }
         }
-        let service = Arc::new(KeeperService {
-            store: segments,
-            demand: None,
-        });
+        let service = Arc::new(KeeperService { store: segments });
         let served_cell = identity.caller().scope.cell.clone();
         listeners.push(tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();

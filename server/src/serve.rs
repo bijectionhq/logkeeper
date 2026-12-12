@@ -67,7 +67,15 @@ impl Config {
         let identity = reloading.current();
         let (_, cell) = validate_identity(&self, &identity)?;
         let _ = reloading.acceptor()?;
-        let segments = open_store(&self, &reloading, &cell)?;
+        if self.advance_directory.is_some() && self.hints.is_none() {
+            return Err(invalid("advance_directory requires keeper hints"));
+        }
+        let demand = self
+            .advance_directory
+            .as_ref()
+            .map(|config| PoolDemand::new(config, &cell))
+            .transpose()?;
+        let segments = open_store(&self, &reloading, &cell, demand.clone())?;
         segments.set_draining(self.draining);
 
         let mut background = JoinSet::new();
@@ -76,12 +84,13 @@ impl Config {
         start_hold_release(&segments, &stop, &mut background);
         start_drain_signal(&segments, &stop, &mut background)?;
         let forwarding_metrics = Arc::new(metrics::ForwardingMetrics::default());
-        let demand = start_hints(
+        start_hints(
             &self,
             &cell,
             &reloading,
             &listeners,
             &segments,
+            demand,
             &forwarding_metrics,
             &stop,
             &mut background,
@@ -96,10 +105,7 @@ impl Config {
             &mut background,
         );
 
-        let service = Arc::new(KeeperService {
-            store: segments,
-            demand,
-        }) as Arc<dyn SegmentService>;
+        let service = Arc::new(KeeperService { store: segments }) as Arc<dyn SegmentService>;
         accept_connections(
             &listeners,
             &reloading,
@@ -182,8 +188,9 @@ fn open_store(
     config: &Config,
     reloading: &Arc<ReloadingIdentity>,
     cell: &CellId,
+    demand: Option<Arc<PoolDemand>>,
 ) -> io::Result<Arc<SegmentStore>> {
-    Ok(Arc::new(SegmentStore::open(
+    let store = SegmentStore::open(
         &config.data.join("segments"),
         StoreSettings {
             identity: KeeperIdentity::signed(
@@ -196,7 +203,12 @@ fn open_store(
             capacity: config.capacity,
             expiry_ms: config.segment_expiry_secs.saturating_mul(1000),
         },
-    )?))
+    )?;
+    let store = match demand {
+        Some(demand) => store.with_owner_feed_demand(move |signal| demand.observe(signal)),
+        None => store,
+    };
+    Ok(Arc::new(store))
 }
 
 /// SPEC §7.2–§7.3: reload the identity whenever its files change, and log
@@ -322,10 +334,11 @@ async fn start_hints(
     identity: &Arc<ReloadingIdentity>,
     listeners: &[TcpListener],
     segments: &Arc<SegmentStore>,
+    demand: Option<Arc<PoolDemand>>,
     forwarding_metrics: &Arc<metrics::ForwardingMetrics>,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
-) -> io::Result<Option<Arc<PoolDemand>>> {
+) -> io::Result<()> {
     if let Some(hints) = config.hints.clone() {
         use hints::{Advertiser, FileObjects};
         use logkeeper_net::S3Objects;
@@ -395,11 +408,6 @@ async fn start_hints(
                 "keeper clock drift must be shorter than the advertisement TTL",
             ));
         }
-        let demand = config
-            .advance_directory
-            .as_ref()
-            .map(|config| PoolDemand::new(config, cell))
-            .transpose()?;
         let (published, presence) = watch::channel(None);
         if let Some(demand) = &demand {
             let routing = forwarding::start(
@@ -473,12 +481,8 @@ async fn start_hints(
                 }
             }
         });
-        return Ok(demand);
     }
-    if config.advance_directory.is_some() {
-        return Err(invalid("advance_directory requires keeper hints"));
-    }
-    Ok(None)
+    Ok(())
 }
 
 /// The next connection on any of `listeners`, polling them round-robin from

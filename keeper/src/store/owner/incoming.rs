@@ -134,6 +134,22 @@ pub enum Held {
     Wait(AdvanceWake),
 }
 
+/// Demand established by the owner feed's own decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerFeedDemand<'a> {
+    Admitted {
+        scope: &'a Scope,
+        domain: Option<&'a DomainId>,
+    },
+    /// An authorized route lookup needs a view before it can answer.
+    FirstDiscovery {
+        scope: &'a Scope,
+        domain: Option<&'a DomainId>,
+    },
+}
+
+type DemandObserver = dyn Fn(OwnerFeedDemand<'_>) + Send + Sync;
+
 /// Open each journal on its first mutation. A cold open or sync in one
 /// stream never holds the segment WAL lock or a different stream's lock.
 pub(in crate::store) struct OwnerJournals {
@@ -149,6 +165,7 @@ pub(in crate::store) struct OwnerJournals {
     holds: Holds,
     advance_work: Arc<tokio::sync::Notify>,
     maintenance_changed: tokio::sync::Notify,
+    demand: Option<Box<DemandObserver>>,
     /// Each data pool's storage domain (R88), learned from an own-pool
     /// caller's certificate and from forwarded segment geneses (whose domain
     /// keepers admitted only from a creator certified in it). Durable
@@ -182,8 +199,28 @@ impl OwnerJournals {
             holds: Holds::new(MAX_HELD_ADVANCES),
             advance_work,
             maintenance_changed: tokio::sync::Notify::new(),
+            demand: None,
             pool_domains: Mutex::new(pool_domains),
         })
+    }
+
+    pub(in crate::store) fn observe_demand(&mut self, observer: Box<DemandObserver>) {
+        self.demand = Some(observer);
+    }
+
+    fn note_demand(&self, demand: OwnerFeedDemand<'_>) {
+        if let Some(observer) = &self.demand {
+            observer(demand);
+        }
+    }
+
+    fn note_reader(&self, caller: &Caller, scope: &Scope, reply: &SegReply) {
+        if matches!(reply, SegReply::Owner(_)) {
+            self.note_demand(OwnerFeedDemand::Admitted {
+                scope,
+                domain: caller.domain.as_ref(),
+            });
+        }
     }
 
     /// Record, durably, that the data pool `scope` belongs to `domain`. A
@@ -376,7 +413,18 @@ impl OwnerJournals {
                 self.traffic.lock().read(&stream, now_us),
             )));
         }
-        self.with_journal(stream.clone(), |journal| {
+        // A forwarded genesis of this pool names the pool's domain
+        // (keepers admit a genesis only from a creator certified in it).
+        let forwarded = match &mutation {
+            OwnerMutation::Forward(advance)
+                if advance.evidence.genesis.db.cell == stream.scope.cell
+                    && advance.evidence.genesis.db.pool == stream.scope.pool =>
+            {
+                Some(advance.evidence.genesis.domain.clone())
+            }
+            _ => None,
+        };
+        let (reply, forwarded) = self.with_journal(stream.clone(), |journal| {
             if let Some(oldest) = self.views.oldest_readable(&stream.scope, now_us) {
                 journal
                     .state
@@ -404,7 +452,7 @@ impl OwnerJournals {
                 _ => true,
             };
             if !ready {
-                return Ok(SegReply::Refused(SegRefusal::Busy));
+                return Ok((SegReply::Refused(SegRefusal::Busy), None));
             }
             let high = journal.state.high();
             let key = match &mutation {
@@ -414,24 +462,13 @@ impl OwnerJournals {
                 _ => None,
             };
             let watermark = matches!(mutation, OwnerMutation::Watermark { .. });
-            // A forwarded genesis of this pool names the pool's domain
-            // (keepers admit a genesis only from a creator certified in it).
-            let forwarded = match &mutation {
-                OwnerMutation::Forward(advance)
-                    if advance.evidence.genesis.db.cell == stream.scope.cell
-                        && advance.evidence.genesis.db.pool == stream.scope.pool =>
-                {
-                    Some(advance.evidence.genesis.domain.clone())
-                }
-                _ => None,
-            };
             let reply = apply(journal, mutation, now_us, view)?;
-            if let Some(domain) = &forwarded
-                && matches!(reply, SegReply::Owner(OwnerReply::Applied { .. }))
-            {
+            let applied = matches!(reply, SegReply::Owner(OwnerReply::Applied { .. }));
+            let forwarded = forwarded.filter(|_| applied);
+            if let Some(domain) = &forwarded {
                 self.learn_domain(&stream.scope, domain);
             }
-            if watermark && matches!(reply, SegReply::Owner(OwnerReply::Applied { .. })) {
+            if watermark && applied {
                 journal.state.bind_view_members(view, &access.members);
             }
             if let Some(key) = key
@@ -440,8 +477,15 @@ impl OwnerJournals {
                 self.traffic.lock().record(&stream, key, now_us);
                 self.advance_work.notify_one();
             }
-            Ok(reply)
-        })
+            Ok((reply, forwarded))
+        })?;
+        if let Some(domain) = &forwarded {
+            self.note_demand(OwnerFeedDemand::Admitted {
+                scope: &stream.scope,
+                domain: Some(domain),
+            });
+        }
+        Ok(reply)
     }
 
     pub(in crate::store) fn page(
@@ -465,7 +509,7 @@ impl OwnerJournals {
         else {
             return Ok(SegReply::Refused(SegRefusal::Busy));
         };
-        self.with_journal(stream.clone(), |journal| {
+        let reply = self.with_journal(stream.clone(), |journal| {
             let page = (|| {
                 if journal.writable().is_err() {
                     return Err(OwnerReadError::Busy);
@@ -490,9 +534,11 @@ impl OwnerJournals {
             let reply = page.map_or_else(replay_refusal, |value| {
                 SegReply::Owner(OwnerReply::Page(value))
             });
-            self.catch_up_on_busy(stream, view, journal.state.generation(), &reply);
+            self.catch_up_on_busy(&stream, view, journal.state.generation(), &reply);
             Ok(reply)
-        })
+        })?;
+        self.note_reader(caller, &stream.scope, &reply);
+        Ok(reply)
     }
 
     /// The owner's tail of `stream`, decided at once. A `hold` whose
@@ -506,15 +552,17 @@ impl OwnerJournals {
         hold: Option<&OwnerHold>,
         now_us: i64,
     ) -> io::Result<SegReply> {
-        self.decide_position(
+        let reply = self.decide_position(
             caller,
-            stream,
+            &stream,
             view,
             hold,
             now_us,
             |_| SegReply::Owner(OwnerReply::Elapsed),
             |reply| reply,
-        )
+        )?;
+        self.note_reader(caller, &stream.scope, &reply);
+        Ok(reply)
     }
 
     /// A held position read: its answer now, or a wake-up admitted under
@@ -538,15 +586,23 @@ impl OwnerJournals {
                 Err(Refused::Ended) => Held::Answer(SegReply::Refused(SegRefusal::Stopping)),
             }
         };
-        self.decide_position(
+        let held = self.decide_position(
             caller,
-            stream.clone(),
+            &stream,
             view,
             Some(hold),
             now_us,
             admitted,
             Held::Answer,
-        )
+        )?;
+        match &held {
+            Held::Answer(reply) => self.note_reader(caller, &stream.scope, reply),
+            Held::Wait(_) => self.note_demand(OwnerFeedDemand::Admitted {
+                scope: &stream.scope,
+                domain: caller.domain.as_ref(),
+            }),
+        }
+        Ok(held)
     }
 
     /// The position read's one decision. `pending` runs under the stream's
@@ -555,14 +611,14 @@ impl OwnerJournals {
     fn decide_position<T>(
         &self,
         caller: &Caller,
-        stream: AdvanceStream,
+        stream: &AdvanceStream,
         view: u64,
         hold: Option<&OwnerHold>,
         now_us: i64,
         pending: impl FnOnce(&OwnerHold) -> T,
         answer: impl Fn(SegReply) -> T,
     ) -> io::Result<T> {
-        if let Some(refusal) = self.authorize_read(caller, &stream) {
+        if let Some(refusal) = self.authorize_read(caller, stream) {
             return Ok(answer(SegReply::Refused(refusal)));
         }
         if hold.is_some_and(|hold| !hold.bounded()) {
@@ -570,7 +626,7 @@ impl OwnerJournals {
         }
         let Some(access) = self
             .views
-            .get(&stream, view, now_us, true)
+            .get(stream, view, now_us, true)
             .filter(|access| access.owners.contains(&self.owner))
         else {
             return Ok(answer(SegReply::Refused(SegRefusal::Busy)));
@@ -585,7 +641,7 @@ impl OwnerJournals {
                 };
             if !ready {
                 self.queue_catchup(OwnerCatchup::Cold {
-                    stream,
+                    stream: stream.clone(),
                     view,
                     generation: journal.state.generation(),
                 });
@@ -617,7 +673,7 @@ impl OwnerJournals {
         if !self.directory(&digest).join(super::WAL_NAME).try_exists()? {
             return Ok(SegReply::Refused(SegRefusal::NotFound));
         }
-        self.with_journal(cursor.stream.clone(), |journal| {
+        let reply = self.with_journal(cursor.stream.clone(), |journal| {
             Ok(match journal.writable() {
                 Ok(()) => journal
                     .state
@@ -627,7 +683,9 @@ impl OwnerJournals {
                     }),
                 Err(_) => SegReply::Refused(SegRefusal::Busy),
             })
-        })
+        })?;
+        self.note_reader(caller, &cursor.stream.scope, &reply);
+        Ok(reply)
     }
 
     pub(in crate::store) fn replay_page(
@@ -652,7 +710,7 @@ impl OwnerJournals {
         else {
             return Ok(SegReply::Refused(SegRefusal::Busy));
         };
-        self.with_journal(stream.clone(), |journal| {
+        let reply = self.with_journal(stream.clone(), |journal| {
             let page = (|| {
                 if journal.writable().is_err() {
                     return Err(OwnerReadError::Busy);
@@ -681,9 +739,11 @@ impl OwnerJournals {
             let reply = page.map_or_else(replay_refusal, |value| {
                 SegReply::Owner(OwnerReply::ReplayPage(value))
             });
-            self.catch_up_on_busy(stream, view, journal.state.generation(), &reply);
+            self.catch_up_on_busy(&stream, view, journal.state.generation(), &reply);
             Ok(reply)
-        })
+        })?;
+        self.note_reader(caller, &stream.scope, &reply);
+        Ok(reply)
     }
 
     pub(in crate::store) fn routing(
@@ -703,10 +763,18 @@ impl OwnerJournals {
         {
             return SegReply::Refused(SegRefusal::Malformed);
         }
-        self.views
-            .routing(scope, interval, held)
-            .map(|value| SegReply::Owner(OwnerReply::Routes(value)))
-            .unwrap_or(SegReply::Refused(SegRefusal::Busy))
+        let Some(routes) = self.views.routing(scope, interval, held) else {
+            self.note_demand(OwnerFeedDemand::FirstDiscovery {
+                scope,
+                domain: caller.domain.as_ref(),
+            });
+            return SegReply::Refused(SegRefusal::Busy);
+        };
+        self.note_demand(OwnerFeedDemand::Admitted {
+            scope,
+            domain: caller.domain.as_ref(),
+        });
+        SegReply::Owner(OwnerReply::Routes(routes))
     }
 
     fn authorize_read(&self, caller: &Caller, stream: &AdvanceStream) -> Option<SegRefusal> {
@@ -896,14 +964,14 @@ impl OwnerJournals {
 
     fn catch_up_on_busy(
         &self,
-        stream: AdvanceStream,
+        stream: &AdvanceStream,
         view: u64,
         generation: u128,
         reply: &SegReply,
     ) {
         if matches!(reply, SegReply::Refused(SegRefusal::Busy)) {
             self.queue_catchup(OwnerCatchup::Cold {
-                stream,
+                stream: stream.clone(),
                 view,
                 generation,
             });
