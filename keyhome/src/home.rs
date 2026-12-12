@@ -154,10 +154,10 @@ impl KeyHome {
     /// The object at `relative`, or [`Error::Punctured`] where a tombstone retired it.
     pub async fn read(&self, relative: &str) -> Result<Option<StoredKey<'_>>> {
         let path = self.path(relative)?;
-        let (found, primary) = match self.primary.get(&path).await.map_err(Error::from) {
+        let (found, primary) = match self.primary.get(&path).await {
             Ok(found) => (found, true),
-            Err(Error::Unavailable(_)) => (self.secondary.get(&path).await?, false),
-            Err(error) => return Err(error),
+            Err(RegisterError::Busy) => (self.secondary.get(&path).await?, false),
+            Err(error) => return Err(error.into()),
         };
         let Some((bytes, tag)) = found else {
             return Ok(None);
@@ -178,7 +178,7 @@ impl KeyHome {
     /// Brings the secondary up to the primary's copy of `relative`, and returns that copy as [`Self::read`] would: a
     /// tombstone is followed and then refused [`Error::Punctured`]. Success means the secondary holds the primary's
     /// revision, as read here, or a later one. It reads the primary only: while the primary is unreachable nothing can
-    /// be confirmed, and it refuses [`Error::Unavailable`]. Where the primary holds nothing it follows nothing and
+    /// be confirmed. Where the primary holds nothing it follows nothing and
     /// returns `None`.
     pub async fn settle(&self, relative: &str) -> Result<Option<StoredKey<'_>>> {
         let path = self.path(relative)?;
@@ -255,7 +255,9 @@ impl KeyHome {
             }
             Err(error) => return Err(error.into()),
         }
-        self.follow(&path, revision, bytes).await
+        self.follow(&path, revision, bytes)
+            .await
+            .map_err(after_primary)
     }
 
     /// Brings the secondary up to `revision`, unless it already holds that revision or a later one.
@@ -298,10 +300,10 @@ impl KeyHome {
             ))
         })?;
         let prefix = format!("{}/", self.path(relative)?);
-        let paths = match self.primary.list(&prefix).await.map_err(Error::from) {
+        let paths = match self.primary.list(&prefix).await {
             Ok(paths) => paths,
-            Err(Error::Unavailable(_)) => self.secondary.list(&prefix).await?,
-            Err(error) => return Err(error),
+            Err(RegisterError::Busy) => self.secondary.list(&prefix).await?,
+            Err(error) => return Err(error.into()),
         };
         Ok(paths
             .into_iter()
@@ -314,7 +316,10 @@ impl KeyHome {
     pub(crate) async fn delete(&self, relative: &str) -> Result<()> {
         let path = self.path(relative)?;
         self.primary.delete(&path).await?;
-        Ok(self.secondary.delete(&path).await?)
+        self.secondary
+            .delete(&path)
+            .await
+            .map_err(|error| after_primary(error.into()))
     }
 
     /// Retires `relative` in both buckets: its key material is overwritten, and no later write or create succeeds.
@@ -326,12 +331,22 @@ impl KeyHome {
             let condition = match self.primary.get(&path).await? {
                 None => Condition::Absent,
                 Some((held, tag)) => match unwrap_envelope(&held) {
-                    Ok((_, None)) => return self.follow(&path, u64::MAX, tombstone()).await,
+                    Ok((_, None)) => {
+                        return self
+                            .follow(&path, u64::MAX, tombstone())
+                            .await
+                            .map_err(after_primary);
+                    }
                     _ => Condition::Matches(tag),
                 },
             };
             match self.primary.put_if(&path, tombstone(), condition).await {
-                Ok(_) => return self.follow(&path, u64::MAX, tombstone()).await,
+                Ok(_) => {
+                    return self
+                        .follow(&path, u64::MAX, tombstone())
+                        .await
+                        .map_err(after_primary);
+                }
                 Err(RegisterError::Lost) => continue,
                 Err(error) => return Err(error.into()),
             }
@@ -340,6 +355,14 @@ impl KeyHome {
             "{path} kept changing while it was retired"
         )))
     }
+}
+
+// A bucket refusal at the replica can be definite while the custody write is
+// incomplete. The caller must settle from the primary after a partial effect.
+fn after_primary(error: Error) -> Error {
+    Error::Unavailable(format!(
+        "primary changed before replica settlement: {error}"
+    ))
 }
 
 fn valid_path(path: &str) -> bool {
@@ -589,7 +612,7 @@ mod tests {
             "the fallback serves the acknowledged write"
         );
         assert!(
-            matches!(home.settle("k").await, Err(Error::Unavailable(_))),
+            matches!(home.settle("k").await, Err(Error::Busy(_))),
             "nothing is confirmed without the primary"
         );
         assert!(
@@ -664,7 +687,7 @@ mod tests {
             "the secondary still holds the key"
         );
         assert!(
-            matches!(home.settle("k").await, Err(Error::Unavailable(_))),
+            matches!(home.settle("k").await, Err(Error::Busy(_))),
             "not settled"
         );
         secondary.set_refuse_puts(false);

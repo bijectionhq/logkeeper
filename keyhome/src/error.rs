@@ -5,7 +5,7 @@ use std::fmt;
 pub enum Error {
     /// A conditional write lost to a concurrent one.
     Conflict,
-    /// Retries ran out under contention; retry later.
+    /// The operation was throttled or contended; retry it.
     Busy(String),
     /// A bucket keeps object versions, so a deleted key would survive in it.
     Versioned(String),
@@ -19,7 +19,7 @@ pub enum Error {
     Unsupported(String),
     /// A leaf whose key was punctured, or outside the format's widths.
     Punctured,
-    /// A caller asked for something the format cannot hold.
+    /// A definite refusal of the request or its result.
     Invalid(String),
     /// The lineage's key was destroyed with its last fork family member, and is never created again.
     Destroyed,
@@ -51,9 +51,9 @@ impl From<logkeeper_proto::RegisterError> for Error {
         use logkeeper_proto::RegisterError;
         match error {
             RegisterError::Lost => Self::Conflict,
-            RegisterError::Busy => Self::Unavailable("key bucket is busy".into()),
+            RegisterError::Busy => Self::Busy("key bucket is busy".into()),
             RegisterError::Ambiguous => Self::Unavailable("key bucket outcome is unknown".into()),
-            RegisterError::Failed(message) => Self::Unavailable(message),
+            RegisterError::Failed(message) => Self::Invalid(message),
         }
     }
 }

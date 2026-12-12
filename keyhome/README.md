@@ -44,7 +44,7 @@ RTDB owns publication keyrings, page keys, lineage keys, and custody groups.
   already made, a keyring update that changes nothing, a create that finds the
   object stored, or a repeated retirement: each follows what the primary holds.
   A write whose follow failed is not acknowledged, and its retry finishes it.
-- A read falls back to the secondary only while the primary is unreachable. It
+- A read or list falls back to the secondary only on a retryable primary availability refusal. It
   serves a revision at or past every acknowledged one, so it never brings back a
   key whose puncture or tombstone was acknowledged. A destruction still in
   flight, taken by the primary but not yet followed, can be read there until

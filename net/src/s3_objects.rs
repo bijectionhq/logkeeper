@@ -58,6 +58,16 @@ fn classify<E: std::error::Error + Send + Sync + 'static>(
     }
 }
 
+fn classify_read<E: std::error::Error + Send + Sync + 'static>(
+    error: SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
+) -> RegisterError {
+    match classify(error) {
+        // A read changes nothing. A transport failure can be retried.
+        RegisterError::Ambiguous => RegisterError::Busy,
+        other => other,
+    }
+}
+
 impl Objects for S3Objects {
     fn get<'a>(
         &'a self,
@@ -137,11 +147,7 @@ impl Objects for S3Objects {
                 Err(error) if error.raw_response().map(|r| r.status().as_u16()) == Some(304) => {
                     Ok(TaggedObject::Unchanged)
                 }
-                Err(error) => Err(match classify(error) {
-                    // A read changes nothing: an unknown outcome is a retry.
-                    RegisterError::Ambiguous => RegisterError::Busy,
-                    other => other,
-                }),
+                Err(error) => Err(classify_read(error)),
             }
         })
     }
@@ -205,7 +211,7 @@ impl Bucket for S3Objects {
                     .set_continuation_token(continuation.clone())
                     .send()
                     .await
-                    .map_err(classify)?;
+                    .map_err(classify_read)?;
                 for object in page.contents() {
                     let key = object
                         .key()
