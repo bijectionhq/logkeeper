@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -10,6 +12,7 @@ use logkeeper_contract::{
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
+use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use super::{HeadAuthority, Log, SegmentReader, local::writer_epoch, segment_key_error};
@@ -21,24 +24,94 @@ pub struct FencedPrefix<'a> {
     reader: &'a SegmentReader,
     segment: &'a SegmentRef,
     end: Lsn,
-    chain: Digest32,
+    // A boundary joins this index only after its entire suffix reaches an
+    // already certified boundary. The index is private to this certificate.
+    certified: Mutex<BTreeMap<Lsn, Digest32>>,
 }
 
 impl FencedPrefix<'_> {
     pub async fn read(&self, from: Lsn, max: usize) -> ReadResult<Page> {
-        let page = self.reader.read_through(self.segment, from, max, self.end, true).await?;
-        if page.records.last().is_some_and(|(at, _)| *at == self.end) && page.chain != self.chain {
-            return Err(Refusal::Corrupted);
-        }
-        Ok(page)
+        self.reader
+            .read_through(self.segment, from, max, self.end, true, Some(self))
+            .await
     }
 
     pub async fn plain_batch(&self, at: Lsn) -> ReadResult<PlainBatch> {
-        let batch = self.reader.plain_batch_through(self.segment, at, self.end).await?;
-        if batch.seal.last == self.end && batch.seal.chain != self.chain {
-            return Err(Refusal::Corrupted);
+        self.reader
+            .plain_batch_through(self.segment, at, self.end, Some(self))
+            .await
+    }
+
+    async fn certify(&self, keeper: KeeperId, opening: BatchSeal) -> ReadResult<()> {
+        let mut last = opening.last;
+        let mut chain = opening.chain;
+        let mut boundaries = Vec::new();
+        loop {
+            let (anchor, known) = {
+                let certified = self.certified.lock();
+                let (&at, &digest) = certified.range(last..).next().ok_or(Refusal::Corrupted)?;
+                (at, digest)
+            };
+            if anchor == last {
+                if known != chain {
+                    return Err(Refusal::Corrupted);
+                }
+                self.certified.lock().extend(boundaries);
+                return Ok(());
+            }
+            boundaries.push((last, chain));
+            let (seals, _) = self
+                .reader
+                .read_seal_page(
+                    self.segment,
+                    keeper,
+                    Lsn(last.0 + 1),
+                    anchor,
+                    logkeeper_contract::MAX_APPEND_RECORDS as u32,
+                    usize::MAX,
+                )
+                .await?;
+            if seals.is_empty() {
+                return Err(Refusal::Unreachable);
+            }
+            let count = seals.len();
+            for (index, seal) in seals.into_iter().enumerate() {
+                if !law::seal_link(last.0, seal.last.0, seal.previous_last.0, seal.previous == chain)
+                {
+                    return Err(Refusal::Corrupted);
+                }
+                last = seal.last;
+                chain = seal.chain;
+                if index + 1 < count {
+                    boundaries.push((last, chain));
+                }
+            }
         }
-        Ok(batch)
+    }
+
+    async fn certify_batch(&self, keeper: KeeperId, seal: BatchSeal) -> ReadResult<()> {
+        // Check the whole batch against ciphertext, including its initial
+        // commitment prefix. A signed but differently rooted batch cannot
+        // substitute for the opening returned by the ciphertext read.
+        let (seals, _) = self
+            .reader
+            .read_seal_page(
+                self.segment,
+                keeper,
+                Lsn(seal.previous_last.0 + 1),
+                seal.last,
+                logkeeper_proto::MAX_RECORDS,
+                1,
+            )
+            .await?;
+        let checked = seals.first().ok_or(Refusal::Unreachable)?;
+        if !checked.reseals(&seal) {
+            return Err(Refusal::Equivocated {
+                held: Some(Box::new(*checked)),
+                sent: Box::new(seal),
+            });
+        }
+        self.certify(keeper, *checked).await
     }
 }
 
@@ -232,11 +305,12 @@ impl SegmentReader {
                 }
             }
         };
-        self.read_through(segment, from, max, committed, sealed).await
+        self.read_through(segment, from, max, committed, sealed, None).await
     }
 
     async fn read_through(
         &self, segment: &SegmentRef, from: Lsn, max: usize, committed: Lsn, sealed: bool,
+        prefix: Option<&FencedPrefix<'_>>,
     ) -> ReadResult<Page> {
         let from = from.max(segment.genesis.base);
         if from > committed || max == 0 {
@@ -257,7 +331,7 @@ impl SegmentReader {
         let want = (committed.0 - from.0 + 1).min(ask as u64) as u32;
         let mut best: Vec<(Lsn, Record)> = Vec::new();
         let mut best_base_chain = chain_base(segment.id);
-        let mut trimmed = None;
+        let mut failure = Refusal::Unreachable;
         for member in &segment.genesis.members {
             match self
                 .io.call(
@@ -286,7 +360,20 @@ impl SegmentReader {
                         Err(error @ Refusal::Equivocated { .. }) => return Err(error),
                         Err(_) => continue,
                     };
-                    let covered = verified.last().map_or(0, |seal| (seal.last.0 - from.0 + 1) as usize);
+                    let Some(seal) = verified.last() else {
+                        continue;
+                    };
+                    if let Some(prefix) = prefix {
+                        match prefix.certify(member.keeper, *seal).await {
+                            Ok(()) => {}
+                            Err(error @ Refusal::Equivocated { .. }) => return Err(error),
+                            Err(error) => {
+                                failure = error;
+                                continue;
+                            }
+                        }
+                    }
+                    let covered = (seal.last.0 - from.0 + 1) as usize;
                     records.truncate(covered);
                     records.truncate(page_max);
                     if records.len() > best.len() {
@@ -297,16 +384,13 @@ impl SegmentReader {
                         break;
                     }
                 }
-                Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => trimmed = Some(base),
+                Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => failure = Refusal::Trimmed { base },
                 Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => return Err(plain_fault(segment, seal)),
                 _ => {}
             }
         }
         if best.is_empty() {
-            return Err(match trimmed {
-                Some(base) => Refusal::Trimmed { base },
-                None => Refusal::Unreachable,
-            });
+            return Err(failure);
         }
         let mut end_chain = best_base_chain;
         let mut opened = Vec::with_capacity(best.len());
@@ -458,14 +542,21 @@ impl SegmentReader {
     pub async fn plain_batch(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<PlainBatch> {
         self.heads.scoped_segment(segment)?;
         let committed = self.committed_bound(segment).await?;
-        self.plain_batch_through(segment, at, committed).await
+        self.plain_batch_through(segment, at, committed, None).await
     }
 
-    async fn plain_batch_through(&self, segment: &SegmentRef, at: Lsn, committed: Lsn) -> ReadResult<PlainBatch> {
+    async fn plain_batch_through(
+        &self,
+        segment: &SegmentRef,
+        at: Lsn,
+        committed: Lsn,
+        prefix: Option<&FencedPrefix<'_>>,
+    ) -> ReadResult<PlainBatch> {
         if at < segment.genesis.base || at > committed {
             return Err(Refusal::NotFound);
         }
         let mut dropped = 0;
+        let mut failure = Refusal::Unreachable;
         for member in segment.members() {
             match self.io.call(member.keeper, SegRequest::PlainBatch { segment: segment.id, at }).await {
                 Ok(SegReply::PlainBatch(batch))
@@ -477,6 +568,16 @@ impl SegmentReader {
                     if !batch.seal.matches_plain_commits(batch.commits.iter().copied()) {
                         return Err(plain_fault(segment, batch.seal));
                     }
+                    if let Some(prefix) = prefix {
+                        match prefix.certify_batch(member.keeper, batch.seal).await {
+                            Ok(()) => {}
+                            Err(error @ Refusal::Equivocated { .. }) => return Err(error),
+                            Err(error) => {
+                                failure = error;
+                                continue;
+                            }
+                        }
+                    }
                     return Ok(batch);
                 }
                 Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => return Err(plain_fault(segment, seal)),
@@ -484,7 +585,7 @@ impl SegmentReader {
                 _ => {}
             }
         }
-        if dropped >= QUORUM { Err(Refusal::Punctured) } else { Err(Refusal::Unreachable) }
+        if dropped >= QUORUM { Err(Refusal::Punctured) } else { Err(failure) }
     }
 
     /// One member's seal page, clipped at the caller's cut and verified
@@ -758,7 +859,12 @@ impl Log {
     ) -> ReadResult<FencedPrefix<'a>> {
         self.scoped_segment(segment)?;
         certificate.admits(segment, end, &chain, Admit::Fenced, self.verifier())?;
-        Ok(FencedPrefix { reader: &self.segments, segment, end, chain })
+        Ok(FencedPrefix {
+            reader: &self.segments,
+            segment,
+            end,
+            certified: Mutex::new(BTreeMap::from([(end, chain)])),
+        })
     }
 
     pub async fn predecessor(&self, segment: &SegmentRef) -> ReadResult<Option<SegmentRef>> {
