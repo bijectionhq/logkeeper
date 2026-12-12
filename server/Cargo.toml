@@ -21,7 +21,6 @@ doc = false
 
 [dependencies]
 bytes = "1"
-futures = "0.3"
 logkeeper-contract = { path = "../contract", features = ["serde"] }
 logkeeper-keeper = { path = "../keeper", features = ["serde"] }
 logkeeper-net = { path = "../net", features = ["s3", "default-https", "tls"] }
