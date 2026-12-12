@@ -191,6 +191,21 @@ impl Committer {
         Ok((offset, (self.shared.clock)()))
     }
 
+    pub(super) fn fence_current_cut(
+        &self,
+        scope: &Scope,
+        offset: u64,
+        fence: impl FnOnce(),
+    ) -> io::Result<bool> {
+        let queue = self.shared.queue.lock();
+        queue.result()?;
+        if queue.advance_high.get(scope).copied().unwrap_or_default() != offset {
+            return Ok(false);
+        }
+        fence();
+        Ok(true)
+    }
+
     pub(super) fn decide(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         let id = request.segment().expect("a mutation names a segment");
         let shared = &self.shared;

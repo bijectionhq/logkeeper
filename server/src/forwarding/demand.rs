@@ -23,7 +23,7 @@ pub(crate) struct PoolDemand {
 #[derive(Default)]
 struct Demand {
     active: BTreeSet<PoolId>,
-    pending: BTreeSet<PoolId>,
+    pending: HashMap<PoolId, bool>,
     last_request: HashMap<PoolId, Instant>,
 }
 
@@ -51,7 +51,7 @@ impl PoolDemand {
         let mut work = self.work.lock().expect("pool demand");
         work.last_request.insert(scope.pool.clone(), Instant::now());
         if work.active.insert(scope.pool.clone()) {
-            work.pending.insert(scope.pool.clone());
+            work.pending.insert(scope.pool.clone(), false);
             self.ready.notify_one();
         }
     }
@@ -65,27 +65,35 @@ impl PoolDemand {
     }
 
     pub(crate) fn recover(&self, pool: PoolId) {
-        self.work.lock().expect("pool demand").active.insert(pool);
+        let mut work = self.work.lock().expect("pool demand");
+        if work.active.insert(pool.clone()) {
+            work.pending.insert(pool, true);
+            self.ready.notify_one();
+        }
     }
 
     pub(crate) async fn changed(&self) {
         self.ready.notified().await;
     }
 
-    pub(crate) fn take(&self) -> BTreeSet<PoolId> {
+    pub(crate) fn take(&self) -> HashMap<PoolId, bool> {
         std::mem::take(&mut self.work.lock().expect("pool demand").pending)
     }
 
-    pub(crate) fn recent(&self, pool: &PoolId) -> bool {
+    pub(crate) fn until(&self, pool: &PoolId) -> Option<Instant> {
         self.work
             .lock()
             .expect("pool demand")
             .last_request
             .get(pool)
-            .is_some_and(|last| last.elapsed() < HANDOFF_GRACE)
+            .map(|last| *last + HANDOFF_GRACE)
     }
 
-    pub(crate) fn retire(&self, pool: &PoolId) -> bool {
+    pub(crate) fn recent(&self, pool: &PoolId) -> bool {
+        self.until(pool).is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(crate) fn retire(&self, pool: &PoolId, remove_routes: impl FnOnce()) -> bool {
         let mut work = self.work.lock().expect("pool demand");
         if work
             .last_request
@@ -94,6 +102,9 @@ impl PoolDemand {
         {
             return false;
         }
+        // Enqueue route removal before a concurrent request can start a
+        // new follower and publish its routes.
+        remove_routes();
         work.last_request.remove(pool);
         work.active.remove(pool);
         true

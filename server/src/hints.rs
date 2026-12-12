@@ -20,6 +20,10 @@ use logkeeper_proto::{
     index_hint,
 };
 
+use std::sync::Arc;
+
+use tokio::sync::watch;
+
 mod local;
 pub(crate) use local::FileObjects;
 
@@ -46,13 +50,14 @@ impl Advertiser {
     /// the placement leaf, splitting
     /// a leaf it would overfill. A leaf that cannot be written is left for
     /// the next publisher.
-    pub async fn round(
+    pub(crate) async fn round(
         &mut self,
         hints: &dyn Objects,
         store: &SegmentStore,
         now_ms: u64,
         signer: &dyn IdentitySigner,
         verifier: &dyn IdentityVerifier,
+        published: &watch::Sender<Option<Arc<KeeperPresence>>>,
     ) -> Result<(), RegisterError> {
         let presence = KeeperPresence::publish(
             hints,
@@ -66,6 +71,8 @@ impl Advertiser {
             verifier,
         )
         .await?;
+        let presence = Arc::new(presence);
+        published.send_replace(Some(presence.clone()));
         index_hint(
             hints,
             self.cell.as_str(),
@@ -132,8 +139,9 @@ mod tests {
             advertiser.cell.clone(),
             PoolId::new(PoolId::KEEPERS).unwrap(),
         );
+        let (published, _) = watch::channel(None);
         advertiser
-            .round(objects, store, now_ms, &signer, &identities)
+            .round(objects, store, now_ms, &signer, &identities, &published)
             .await
             .unwrap();
     }

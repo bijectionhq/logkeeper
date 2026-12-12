@@ -47,16 +47,16 @@ pub(super) struct SourceRoutes {
 }
 
 impl SourceRoutes {
-    pub(super) fn synchronize(
+    pub(super) fn synchronize<T>(
         &self,
         directory: &Path,
         scope: &Scope,
         source: SourceIncarnation,
-        operation: impl FnOnce(),
-    ) {
+        operation: impl FnOnce() -> T,
+    ) -> T {
         let (slot, _) = self.slot(directory, scope, source);
         let _held = slot.lock();
-        operation();
+        operation()
     }
 
     pub(super) fn with_bounds<T>(

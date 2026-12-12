@@ -848,8 +848,13 @@ routing. Its previously numbered observations remain replayable.
 
 A keeper opens a pool follower for retained local source work, a recovered
 assignment, or an authenticated routing request. Installed routes stay live
-while they owe source or owner service. After departure, the follower keeps
-the handoff window and releases the routes once no local work needs them.
+while they owe source or owner service. The keeper shares its confirmed
+advertisement across independently scheduled followers. When requests and
+source work go idle, the follower can leave after owners acknowledge its
+source cut and the keeper confirms the decided scope tail still equals that
+cut as it revokes local numbering. Observations decided after revocation
+stay in the durable outbox. After departure, the follower keeps the handoff
+window and releases the routes once no local work needs them.
 
 ### 11.3 Durable sources and owner cursors
 

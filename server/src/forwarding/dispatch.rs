@@ -42,12 +42,11 @@ pub(super) fn run_turn(
     capacity: &Arc<Semaphore>,
 ) {
     for (scope, key) in take_batch(store, SegmentStore::take_advance_dispatch) {
+        demand.request(&scope);
         if let Some(view) = views.get(&scope) {
             if let Some((_, route)) = view.streams.range(..=key).next_back() {
                 route.source();
             }
-        } else {
-            demand.request(&scope);
         }
     }
     dispatch_ranges(store, views, rate_work, proposals, retry, capacity);

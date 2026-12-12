@@ -1,30 +1,31 @@
 //! Follow pool views on demand. All source numbering borrows the keeper's
 //! signed placement window; the directory records admissions and departures.
 
-use std::{collections::HashMap, io, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
-use futures::stream::{FuturesUnordered, StreamExt};
 use logkeeper_contract::{
-    CellId, IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SourceIncarnation,
+    IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SourceIncarnation,
 };
-use logkeeper_keeper::SegmentStore;
+use logkeeper_keeper::{SegmentStore, SourceCut};
 use logkeeper_net::{Family, ReloadingIdentity, Transport, connect};
 use logkeeper_proto::{
     KeeperPresence, LeaseDirectory, Objects, RangeId, RegisterError, ViewChanges, ViewFollower,
     ViewSnapshot, ViewUpdate,
 };
-use tokio::time::Instant;
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinSet,
+    time::Instant,
+};
 
 use crate::{
-    forwarding::{DirectoryDiscovery, PoolDemand, RoutingPublisher, RoutingUpdate},
+    forwarding::{DirectoryDiscovery, HANDOFF_GRACE, PoolDemand, RoutingPublisher, RoutingUpdate},
     metrics::{ForwardingLane, ForwardingMetrics},
 };
 
 pub(crate) struct Membership {
     objects: Arc<dyn Objects>,
-    views: HashMap<PoolId, PoolView>,
     identity: Arc<ReloadingIdentity>,
-    keeper: KeeperId,
     demand: Arc<PoolDemand>,
     routing: RoutingPublisher,
     /// The address family this keeper dials its peers' addresses in first.
@@ -38,7 +39,8 @@ struct PoolView {
     installed: Option<SourceIncarnation>,
     published: u64,
     numbered_through: u64,
-    drain: Option<(u64, tokio::sync::oneshot::Receiver<()>)>,
+    drain: Option<Drain>,
+    departing: Option<SourceIncarnation>,
     identity_revision: u64,
     discovery: Arc<DirectoryDiscovery>,
     transport: Arc<dyn Transport>,
@@ -46,35 +48,36 @@ struct PoolView {
     recovering: bool,
 }
 
+struct Drain {
+    epoch: u64,
+    cut: SourceCut,
+    delivered: oneshot::Receiver<()>,
+}
+
 impl Membership {
     pub(crate) fn open(
         objects: Arc<dyn Objects>,
-        keeper: KeeperId,
         identity: Arc<ReloadingIdentity>,
         demand: Arc<PoolDemand>,
         routing: RoutingPublisher,
         store: &SegmentStore,
         prefer: Family,
     ) -> io::Result<Self> {
-        let mut this = Self {
+        let this = Self {
             objects,
-            views: HashMap::new(),
             identity,
-            keeper,
             demand,
             routing,
             prefer,
         };
         // One startup pass to recover assigned routes and retained source
         // work before any traffic. Dormant configured scopes open no follower.
-        let configured: Vec<_> = this.demand.configured().cloned().collect();
-        for pool in configured {
-            let scope = this.scope(pool);
+        for pool in this.demand.configured() {
+            let scope = this.scope(pool.clone());
             if store.has_source_work(&scope) {
                 this.demand.request(&scope);
             } else if store.recorded_source_lease(&scope)?.is_some() {
                 this.demand.recover(scope.pool.clone());
-                this.activate(scope, true);
             }
         }
         Ok(this)
@@ -87,78 +90,34 @@ impl Membership {
         }
     }
 
-    fn activate(&mut self, scope: Scope, recovering: bool) {
-        self.views
-            .entry(scope.pool.clone())
-            .or_insert_with(|| {
-                PoolView::new(scope, &self.objects, &self.identity, recovering, self.prefer)
-            });
-    }
-
-    pub(crate) async fn run(mut self, store: &SegmentStore, period: Duration) {
+    pub(crate) async fn run(
+        self,
+        store: Arc<SegmentStore>,
+        presence: watch::Receiver<Option<Arc<KeeperPresence>>>,
+        period: Duration,
+    ) -> io::Result<()> {
+        let membership = Arc::new(self);
+        let mut followers = JoinSet::new();
         loop {
-            for pool in self.demand.take() {
-                self.activate(self.scope(pool), false);
+            for (pool, recovering) in membership.demand.take() {
+                let scope = membership.scope(pool);
+                let membership = membership.clone();
+                let store = store.clone();
+                let presence = presence.clone();
+                followers.spawn(async move {
+                    let view = PoolView::new(
+                        scope,
+                        &membership.objects,
+                        &membership.identity,
+                        recovering,
+                        membership.prefer,
+                    );
+                    view.follow(&membership, &store, presence, period).await;
+                });
             }
-            if self.views.is_empty() {
-                self.demand.changed().await;
-                continue;
-            }
-            self.refresh(store).await;
             tokio::select! {
-                () = self.demand.changed() => {}
-                () = tokio::time::sleep(period) => {}
-            }
-        }
-    }
-
-    async fn refresh(&mut self, store: &SegmentStore) {
-        let identity = self.identity.as_ref();
-        let objects = self.objects.as_ref();
-        let presence =
-            match KeeperPresence::read(objects, self.demand.cell(), self.keeper, identity).await {
-                Ok(presence) => presence,
-                Err(error) => {
-                    self.routing.metrics.lease_failed(&error);
-                    return;
-                }
-            };
-        let mut proposals: HashMap<_, _> = self
-            .routing
-            .proposals()
-            .into_iter()
-            .map(|proposal| (proposal.scope, (proposal.view, proposal.changes)))
-            .collect();
-        let routing = &self.routing;
-        let mut turns = FuturesUnordered::new();
-        for view in self.views.values_mut() {
-            let proposal = proposals.remove(&view.scope);
-            let presence = presence.as_ref();
-            let requested = self.demand.recent(&view.scope.pool);
-            turns.push(async move {
-                view.turn(
-                    objects, identity, store, presence, routing, proposal, requested,
-                )
-                .await;
-            });
-        }
-        while turns.next().await.is_some() {}
-        drop(turns);
-
-        let idle: Vec<_> = self
-            .views
-            .values()
-            .filter(|view| view.idle(store))
-            .map(|view| view.scope.clone())
-            .collect();
-        for scope in idle {
-            if !self.demand.retire(&scope.pool) {
-                continue;
-            }
-            self.routing.idle(scope.clone()).await;
-            self.views.remove(&scope.pool);
-            if store.has_source_work(&scope) && !store.draining() {
-                self.demand.request(&scope);
+                () = membership.demand.changed() => {}
+                Some(done) = followers.join_next() => done.map_err(io::Error::other)?,
             }
         }
     }
@@ -189,69 +148,129 @@ impl PoolView {
             published: 0,
             numbered_through: 0,
             drain: None,
+            departing: None,
             identity_revision,
             discovery,
             transport,
-            keep_until: Instant::now() + crate::forwarding::HANDOFF_GRACE,
+            keep_until: Instant::now() + HANDOFF_GRACE,
             recovering,
         }
     }
 
-    fn idle(&self, store: &SegmentStore) -> bool {
-        !self.recovering
-            && self.installed.is_none()
-            && !self
-                .chain
-                .current()
-                .members
-                .iter()
-                .any(|member| member.keeper == KeeperId(self.transport.node_id().0))
-            && self.drain.is_none()
-            && Instant::now() >= self.keep_until
-            && (!store.has_source_work(&self.scope) || store.draining())
+    async fn follow(
+        mut self,
+        membership: &Membership,
+        store: &SegmentStore,
+        mut presence: watch::Receiver<Option<Arc<KeeperPresence>>>,
+        period: Duration,
+    ) {
+        loop {
+            let advertised = presence.borrow_and_update().clone();
+            self.turn(membership, store, advertised.as_deref()).await;
+            let idle_at = self.idle_at(&membership.demand);
+            if !self.recovering
+                && self.local_member().is_none()
+                && self.drain.is_none()
+                && idle_at <= Instant::now()
+                && (!store.has_source_work(&self.scope) || store.draining())
+                && membership
+                    .routing
+                    .retire(&membership.demand, &self.scope)
+                    .await
+            {
+                return;
+            }
+
+            let now = Instant::now();
+            let next_turn = now + period;
+            let wake = if idle_at > now && !store.has_source_work(&self.scope) {
+                idle_at.min(next_turn)
+            } else {
+                next_turn
+            };
+            // A first admission can proceed as soon as the keeper has a
+            // confirmed advertisement. Established pools keep their own deadlines.
+            let awaiting_presence = advertised.as_ref().is_none_or(|p| !p.assigns_at(wall_ms()));
+            tokio::select! {
+                () = tokio::time::sleep_until(wake) => {}
+                Ok(()) = presence.changed(), if awaiting_presence => {}
+            }
+        }
+    }
+
+    fn idle_at(&self, demand: &PoolDemand) -> Instant {
+        demand
+            .until(&self.scope.pool)
+            .map_or(self.keep_until, |at| at.max(self.keep_until))
+    }
+
+    fn local_member(&self) -> Option<SourceIncarnation> {
+        let keeper = KeeperId(self.transport.node_id().0);
+        let members = &self.chain.current().members;
+        members
+            .binary_search_by_key(&keeper, |member| member.keeper)
+            .ok()
+            .map(|at| members[at])
     }
 
     async fn turn(
         &mut self,
-        objects: &dyn Objects,
-        identity: &ReloadingIdentity,
+        membership: &Membership,
         store: &SegmentStore,
         presence: Option<&KeeperPresence>,
-        routing: &RoutingPublisher,
-        proposal: Option<(u64, ViewChanges)>,
-        requested: bool,
     ) {
+        let Membership {
+            objects,
+            identity,
+            demand,
+            routing,
+            ..
+        } = membership;
+        let objects = objects.as_ref();
         let was_installed = self.installed.is_some();
-        if let Err(error) = self
+        let requested = demand.recent(&self.scope.pool);
+        let caught_up = match self
             .refresh(objects, identity, store, presence, requested)
             .await
         {
-            routing.metrics.lease_failed(&error);
-            eprintln!(
-                "logkeeper keeper: directory refresh for {}: {error:?}",
-                self.scope.pool
-            );
-        }
+            Ok(caught_up) => caught_up,
+            Err(error) => {
+                routing.metrics.lease_failed(&error);
+                eprintln!(
+                    "logkeeper keeper: directory refresh for {}: {error:?}",
+                    self.scope.pool
+                );
+                false
+            }
+        };
         if was_installed && self.installed.is_none() {
-            self.keep_until = Instant::now() + crate::forwarding::HANDOFF_GRACE;
+            self.keep_until = Instant::now() + HANDOFF_GRACE;
         }
-        if let Some((epoch, change)) = proposal
-            && self.installed.is_some()
-            && self.chain.position().epoch == epoch
+        if self.departing.is_some() && self.departing != self.local_member() {
+            self.departing = None;
+        }
+        if self.departing.is_none() {
+            if self.drain.is_none()
+                && let Some(proposal) = routing.take_proposal(&self.scope)
+                && self.installed.is_some()
+                && self.chain.position().epoch == proposal.view
+                && let Err(error) = self
+                    .propose(objects, identity, store, wall_ms(), proposal.changes)
+                    .await
+            {
+                routing.metrics.lane_failed(ForwardingLane::Range);
+                eprintln!(
+                    "logkeeper keeper: range proposal for {}: {error:?}",
+                    self.scope.pool
+                );
+            }
+            self.publish(routing, identity, store).await;
+        }
+        let idle = self.idle_at(demand) <= Instant::now() && !store.has_source_work(&self.scope);
+        if caught_up
             && let Err(error) = self
-                .propose(objects, identity, store, wall_ms(), change)
+                .finish_drain(objects, identity, store, routing, idle)
                 .await
-        {
-            routing.metrics.lane_failed(ForwardingLane::Range);
-            eprintln!(
-                "logkeeper keeper: range proposal for {}: {error:?}",
-                self.scope.pool
-            );
-        }
-        self.publish(routing, identity, store).await;
-        if let Err(error) = self
-            .finish_drain(objects, identity, store, routing, wall_ms())
-            .await
         {
             routing.metrics.lane_failed(ForwardingLane::Source);
             eprintln!("logkeeper keeper: drain for {}: {error:?}", self.scope.pool);
@@ -333,51 +352,86 @@ impl PoolView {
         identity: &ReloadingIdentity,
         store: &SegmentStore,
         routing: &RoutingPublisher,
-        now_ms: u64,
+        idle: bool,
     ) -> Result<(), RegisterError> {
-        let base = self.chain.position();
-        if self.published != base.epoch || self.installed.is_none() {
+        if let Some(member) = self.departing {
+            return self
+                .complete_departure(objects, identity, store, routing, member)
+                .await;
+        }
+
+        let epoch = self.chain.position().epoch;
+        if self.published != epoch || self.installed.is_none() || !(idle || store.draining()) {
             self.drain = None;
             return Ok(());
         }
-        let member = self.installed.expect("published local member");
         if self
             .drain
             .as_ref()
-            .is_some_and(|(epoch, _)| *epoch != base.epoch)
+            .is_some_and(|drain| drain.epoch != epoch)
         {
             self.drain = None;
         }
-        if let Some((_, pending)) = &mut self.drain {
-            use tokio::sync::oneshot::error::TryRecvError;
-            match pending.try_recv() {
+        if let Some(drain) = &mut self.drain {
+            use oneshot::error::TryRecvError;
+            match drain.delivered.try_recv() {
                 Ok(()) => {
-                    self.drain = None;
-                    if !store.draining() {
-                        return Ok(());
+                    let drain = self.drain.take().expect("delivered drain");
+                    if store
+                        .fence_drained_source_cut(&drain.cut)
+                        .map_err(store_error)?
+                    {
+                        let member = self.installed.expect("drain has an installed source");
+                        // Subsequent turns finish the directory CAS before
+                        // renewing or publishing this source.
+                        self.departing = Some(member);
+                        return self
+                            .complete_departure(objects, identity, store, routing, member)
+                            .await;
                     }
-                    self.leases
-                        .complete_drain(objects, identity, identity, member, now_ms)
-                        .await?;
-                    store.fence_source_lease(&self.scope, member);
-                    let changes = ViewChanges {
-                        remove: vec![member],
-                        ..ViewChanges::default()
-                    };
-                    self.propose(objects, identity, store, now_ms, changes)
-                        .await?;
-                    self.keep_until = Instant::now() + crate::forwarding::HANDOFF_GRACE;
-                    return Ok(());
                 }
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Closed) => self.drain = None,
             }
         }
-        if let Some(cut) = store.drain_source_cut(&self.scope).map_err(store_error)? {
-            self.drain = Some((
-                base.epoch,
-                routing.drain(self.scope.clone(), base.epoch, cut).await,
-            ));
+        let cut = if idle {
+            Some(store.sample_source_cut(&self.scope).map_err(store_error)?)
+        } else {
+            store.drain_source_cut(&self.scope).map_err(store_error)?
+        };
+        if let Some(cut) = cut {
+            let delivered = routing.drain(self.scope.clone(), epoch, cut.clone()).await;
+            self.drain = Some(Drain {
+                epoch,
+                cut,
+                delivered,
+            });
+        }
+        Ok(())
+    }
+
+    async fn complete_departure(
+        &mut self,
+        objects: &dyn Objects,
+        identity: &ReloadingIdentity,
+        store: &SegmentStore,
+        routing: &RoutingPublisher,
+        member: SourceIncarnation,
+    ) -> Result<(), RegisterError> {
+        let now_ms = wall_ms();
+        self.leases
+            .complete_drain(objects, identity, identity, member, now_ms)
+            .await?;
+        let changes = ViewChanges {
+            remove: vec![member],
+            ..ViewChanges::default()
+        };
+        self.propose(objects, identity, store, now_ms, changes)
+            .await?;
+        if self.local_member() != Some(member) {
+            self.departing = None;
+            self.keep_until = Instant::now() + HANDOFF_GRACE;
+            self.publish(routing, identity, store).await;
         }
         Ok(())
     }
@@ -389,7 +443,7 @@ impl PoolView {
         store: &SegmentStore,
         presence: Option<&KeeperPresence>,
         requested: bool,
-    ) -> Result<(), RegisterError> {
+    ) -> Result<bool, RegisterError> {
         let update = refresh_source_view(
             &mut self.chain,
             objects,
@@ -400,20 +454,15 @@ impl PoolView {
         )
         .await?;
         if update == ViewUpdate::CatchingUp {
-            return Ok(());
+            return Ok(false);
         }
         self.recovering = false;
-        let keeper = KeeperId(identity.node().0);
-        let current = self
-            .chain
-            .current()
-            .members
-            .binary_search_by_key(&keeper, |member| member.keeper)
-            .ok()
-            .map(|at| self.chain.current().members[at]);
         let now_ms = wall_ms();
 
-        if let Some(member) = current {
+        if let Some(member) = self.local_member() {
+            if self.departing == Some(member) {
+                return Ok(true);
+            }
             if let Some(presence) = presence.filter(|presence| presence.assigns_at(now_ms)) {
                 match self
                     .leases
@@ -431,17 +480,17 @@ impl PoolView {
                     Err(error) => return Err(error),
                 }
             }
-            return self
-                .remove_expired(objects, identity, store, member, now_ms)
-                .await;
+            self.remove_expired(objects, identity, store, member, now_ms)
+                .await?;
+            return Ok(true);
         }
         let Some(presence) = presence.filter(|presence| presence.assigns_at(now_ms)) else {
-            return Ok(());
+            return Ok(true);
         };
         if (store.draining() && store.live() == 0)
             || !(requested || store.has_source_work(&self.scope))
         {
-            return Ok(());
+            return Ok(true);
         }
         let epoch = self
             .chain
@@ -450,7 +499,7 @@ impl PoolView {
             .checked_add(1)
             .ok_or_else(|| register_error(invalid("view epoch exhausted")))?;
         let member = SourceIncarnation {
-            keeper,
+            keeper: KeeperId(identity.node().0),
             incarnation: (u128::from(epoch) << 64)
                 | (uuid::Uuid::new_v4().as_u128() & u128::from(u64::MAX)),
         };
@@ -482,9 +531,10 @@ impl PoolView {
                 &mut self.installed,
             )
             .await?;
-            if update != ViewUpdate::CatchingUp
-                && self.chain.current().members.binary_search(&member).is_ok()
-            {
+            if update == ViewUpdate::CatchingUp {
+                return Ok(false);
+            }
+            if self.chain.current().members.binary_search(&member).is_ok() {
                 let lease = self
                     .leases
                     .current_lease(objects, identity, member, presence)
@@ -495,7 +545,7 @@ impl PoolView {
                 self.installed = Some(member);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn propose(
@@ -636,7 +686,7 @@ fn store_error(error: logkeeper_keeper::AdvanceStoreError) -> RegisterError {
 mod tests {
     use super::*;
     use crate::hints::FileObjects;
-    use logkeeper_contract::{AdvanceStream, PoolId, Zone};
+    use logkeeper_contract::{AdvanceStream, CellId, PoolId, Zone};
     use logkeeper_keeper::{KeeperIdentity, StoreSettings};
     use logkeeper_proto::{HintState, KeeperHint, KeeperLease};
     use logkeeper_testkit::TestIdentities;

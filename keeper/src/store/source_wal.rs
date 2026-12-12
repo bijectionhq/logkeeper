@@ -111,13 +111,13 @@ pub(super) struct SourceWals {
 }
 
 impl SourceWals {
-    pub(super) fn synchronize(
+    pub(super) fn synchronize<T>(
         &self,
         scope: &Scope,
         source: SourceIncarnation,
-        operation: impl FnOnce(),
-    ) {
-        self.routes.synchronize(&self.dir, scope, source, operation);
+        operation: impl FnOnce() -> T,
+    ) -> T {
+        self.routes.synchronize(&self.dir, scope, source, operation)
     }
 
     pub(super) fn initialize(store: &Path) -> io::Result<()> {

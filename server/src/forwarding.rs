@@ -208,8 +208,16 @@ impl RoutingPublisher {
         self.update(RoutingChange::Install(update)).await
     }
 
-    pub(crate) async fn idle(&self, scope: Scope) {
-        self.update(RoutingChange::Idle(scope)).await;
+    pub(crate) async fn retire(&self, demand: &PoolDemand, scope: &Scope) -> bool {
+        let Ok(permit) = self.updates.reserve().await else {
+            self.metrics.lane_failed(ForwardingLane::Dispatch);
+            return demand.retire(&scope.pool, || {});
+        };
+        demand.retire(&scope.pool, || {
+            self.take_proposal(scope);
+            let (installed, _) = oneshot::channel();
+            permit.send((RoutingChange::Idle(scope.clone()), installed));
+        })
     }
 
     async fn update(&self, change: RoutingChange) -> bool {
@@ -245,10 +253,8 @@ impl RoutingPublisher {
         receiver
     }
 
-    pub(crate) fn proposals(&self) -> Vec<RangeProposal> {
-        std::mem::take(&mut *self.proposals.lock().expect("range proposals"))
-            .into_values()
-            .collect()
+    pub(crate) fn take_proposal(&self, scope: &Scope) -> Option<RangeProposal> {
+        self.proposals.lock().expect("range proposals").remove(scope)
     }
 }
 
@@ -259,8 +265,8 @@ pub(crate) fn start(
     stop: CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
 ) -> RoutingPublisher {
-    // Membership submits the next update only after forwarding installs this
-    // one. Each preceding view's handoff is installed in order.
+    // Each follower waits for its own installation, preserving the order
+    // of predecessor handoffs within a scope.
     let (updates, receive) = mpsc::channel(1);
     let proposals = Arc::new(Mutex::new(HashMap::new()));
     let proposals_read = proposals.clone();

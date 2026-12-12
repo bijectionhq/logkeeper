@@ -349,6 +349,19 @@ impl SegmentStore {
             .synchronize(scope, source, || self.source_leases.revoke(scope, source));
     }
 
+    /// Revoke numbering after the current view's owners acknowledge this cut.
+    /// The scope tail and numbering commit point stay fixed through revocation.
+    /// Later observations remain in the outbox for the next admission.
+    pub fn fence_drained_source_cut(&self, cut: &SourceCut) -> Result<bool, AdvanceStoreError> {
+        self.source_wals
+            .synchronize(&cut.scope, cut.source, || {
+                self.commit.fence_current_cut(&cut.scope, cut.offset, || {
+                    self.source_leases.revoke(&cut.scope, cut.source);
+                })
+            })
+            .map_err(Into::into)
+    }
+
     /// Source WAL identity retained across a restart with the same data.
     pub fn outbox_origin(&self, scope: &Scope) -> io::Result<OutboxPosition> {
         let stream = AdvanceStream {

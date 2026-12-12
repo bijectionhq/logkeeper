@@ -24,6 +24,7 @@ use logkeeper_net::{
 use logkeeper_proto::{addresses_encodable, canonical_addresses};
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::watch,
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -399,6 +400,7 @@ async fn start_hints(
             .as_ref()
             .map(|config| PoolDemand::new(config, cell))
             .transpose()?;
+        let (published, presence) = watch::channel(None);
         if let Some(demand) = &demand {
             let routing = forwarding::start(
                 segments.clone(),
@@ -409,7 +411,6 @@ async fn start_hints(
             );
             let membership = Membership::open(
                 objects.clone(),
-                keeper,
                 identity.clone(),
                 demand.clone(),
                 routing,
@@ -419,10 +420,9 @@ async fn start_hints(
             let segments = segments.clone();
             let stop = stop.clone();
             background.spawn(async move {
-                let _ = stop
-                    .run_until_cancelled(membership.run(&segments, period))
-                    .await;
-                Ok(())
+                stop.run_until_cancelled(membership.run(segments, presence, period))
+                    .await
+                    .unwrap_or(Ok(()))
             });
         }
         let segments = Arc::clone(segments);
@@ -436,6 +436,7 @@ async fn start_hints(
                     let objects = objects.clone();
                     let segments = segments.clone();
                     let identity = identity.clone();
+                    let published = published.clone();
                     let (returned, result) = tokio::task::spawn_blocking(move || {
                         let result = runtime.block_on(advertiser.round(
                             objects.as_ref(),
@@ -443,6 +444,7 @@ async fn start_hints(
                             now_ms,
                             identity.as_ref(),
                             identity.as_ref(),
+                            &published,
                         ));
                         (advertiser, result)
                     })
@@ -458,6 +460,7 @@ async fn start_hints(
                             now_ms,
                             identity.as_ref(),
                             identity.as_ref(),
+                            &published,
                         )
                         .await
                 };
