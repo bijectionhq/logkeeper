@@ -441,7 +441,10 @@ coverage.
 | `await_advance(view, cursor, bound)` | The issuing owner's passing cursor or a closed range, or elapsed after the deadline. The caller cancels the hold by dropping the future. |
 
 An invalid cursor or page is refused. A missing or busy owner supplies no
-expiry evidence. On every owner-feed and replay path (`advances`,
+expiry evidence. If an authorized owner read needs a missing local view, it
+signals discovery before returning `Busy`. That signal can start view recovery
+and leaves an existing idle deadline in place.
+On every owner-feed and replay path (`advances`,
 `advance_position`, `await_advance`, and the client's `replay_advances`,
 `advance_replay_vector` and `advance_routes`) a keeper's own refusal is
 answered as itself, through the same mapping as every segment call:

@@ -15,7 +15,8 @@ use parking_lot::Mutex;
 
 use super::domains::{PoolDomain, PoolDomains};
 use super::holds::{AdvanceWake, Holds, MAX_HELD_ADVANCES, Refused};
-use super::{OwnerJournal, codec, traffic::Traffic, views::Views};
+use super::views::{Access, AccessError, Views};
+use super::{OwnerJournal, codec, traffic::Traffic};
 use crate::advances::RETENTION_US;
 use crate::store::{durability::sync_directory, format::ensure_dir};
 
@@ -141,7 +142,7 @@ pub enum OwnerFeedDemand<'a> {
         scope: &'a Scope,
         domain: Option<&'a DomainId>,
     },
-    /// An authorized route lookup needs a view before it can answer.
+    /// An authorized route lookup or direct read needs a view before it can answer.
     FirstDiscovery {
         scope: &'a Scope,
         domain: Option<&'a DomainId>,
@@ -327,7 +328,7 @@ impl OwnerJournals {
             return Ok(SegReply::Refused(SegRefusal::Malformed));
         }
 
-        let Some(access) = self.views.get(&stream, view, now_us, false) else {
+        let Ok(access) = self.views.get(&stream, view, now_us, false) else {
             return Ok(SegReply::Refused(SegRefusal::Busy));
         };
         if let OwnerMutation::Catchup { generation } = &mutation {
@@ -389,7 +390,7 @@ impl OwnerJournals {
                                 .all(|(cursor, range)| {
                                     cursor.seq == 0
                                         && cursor.stream == *range
-                                        && self.views.get(range, view, now_us, false).is_some_and(
+                                        && self.views.get(range, view, now_us, false).is_ok_and(
                                             |target| target.owners.contains(&cursor.owner),
                                         )
                                 })
@@ -401,7 +402,7 @@ impl OwnerJournals {
                     && self
                         .views
                         .get(&stream, *predecessor, now_us, true)
-                        .is_some_and(|previous| previous.owners.contains(&peer))
+                        .is_ok_and(|previous| previous.owners.contains(&peer))
             }
             OwnerMutation::Catchup { .. } => false,
         };
@@ -502,12 +503,9 @@ impl OwnerJournals {
         if let Some(refusal) = self.authorize_read(caller, &stream) {
             return Ok(SegReply::Refused(refusal));
         }
-        let Some(access) = self
-            .views
-            .get(&stream, view, now_us, true)
-            .filter(|access| access.owners.contains(&self.owner))
-        else {
-            return Ok(SegReply::Refused(SegRefusal::Busy));
+        let access = match self.read_access(caller, &stream, view, now_us) {
+            Ok(access) => access,
+            Err(refusal) => return Ok(SegReply::Refused(refusal)),
         };
         let reply = self.with_journal(stream.clone(), |journal| {
             let page = (|| {
@@ -624,12 +622,9 @@ impl OwnerJournals {
         if hold.is_some_and(|hold| !hold.bounded()) {
             return Ok(answer(SegReply::Refused(SegRefusal::Malformed)));
         }
-        let Some(access) = self
-            .views
-            .get(stream, view, now_us, true)
-            .filter(|access| access.owners.contains(&self.owner))
-        else {
-            return Ok(answer(SegReply::Refused(SegRefusal::Busy)));
+        let access = match self.read_access(caller, stream, view, now_us) {
+            Ok(access) => access,
+            Err(refusal) => return Ok(answer(SegReply::Refused(refusal))),
         };
         self.with_journal(stream.clone(), |journal| {
             let closed = journal.state.closed().is_some();
@@ -703,12 +698,9 @@ impl OwnerJournals {
         if let Some(refusal) = self.authorize_read(caller, &stream) {
             return Ok(SegReply::Refused(refusal));
         }
-        let Some(access) = self
-            .views
-            .get(&stream, view, now_us, true)
-            .filter(|access| access.owners.contains(&self.owner))
-        else {
-            return Ok(SegReply::Refused(SegRefusal::Busy));
+        let access = match self.read_access(caller, &stream, view, now_us) {
+            Ok(access) => access,
+            Err(refusal) => return Ok(SegReply::Refused(refusal)),
         };
         let reply = self.with_journal(stream.clone(), |journal| {
             let page = (|| {
@@ -782,6 +774,26 @@ impl OwnerJournals {
             return Some(SegRefusal::NotInScope);
         }
         (!stream.range.valid()).then_some(SegRefusal::Malformed)
+    }
+
+    /// Resolve ownership after read admission. Discovery starts view recovery for
+    /// an unavailable view without refreshing the follower's idle deadline.
+    fn read_access(
+        &self,
+        caller: &Caller,
+        stream: &AdvanceStream,
+        view: u64,
+        now_us: i64,
+    ) -> Result<Access, SegRefusal> {
+        match self.views.get(stream, view, now_us, true) {
+            Ok(access) if access.owners.contains(&self.owner) => return Ok(access),
+            Err(AccessError::MissingView) => self.note_demand(OwnerFeedDemand::FirstDiscovery {
+                scope: &stream.scope,
+                domain: caller.domain.as_ref(),
+            }),
+            Ok(_) | Err(AccessError::MissingStream) => {}
+        }
+        Err(SegRefusal::Busy)
     }
 
     pub(in crate::store) fn checkpoint(

@@ -40,6 +40,11 @@ pub(super) struct Access {
     pub(super) closing: Option<Arc<RangeTransition>>,
 }
 
+pub(super) enum AccessError {
+    MissingView,
+    MissingStream,
+}
+
 impl Views {
     pub(super) fn install(&self, scope: Scope, epoch: u64, view: &ViewSnapshot, now_us: i64) {
         let mut views = self.0.write();
@@ -131,23 +136,27 @@ impl Views {
         epoch: u64,
         now_us: i64,
         old: bool,
-    ) -> Option<Access> {
+    ) -> Result<Access, AccessError> {
         let views = self.0.read();
-        let held = views.get(&stream.scope)?;
+        let held = views.get(&stream.scope).ok_or(AccessError::MissingView)?;
         let routes = if epoch == held.current.epoch {
             &held.current
         } else if old {
-            let (until, routes) = held.recent.get(&epoch)?;
+            let (until, routes) = held.recent.get(&epoch).ok_or(AccessError::MissingView)?;
             if now_us >= *until {
-                return None;
+                return Err(AccessError::MissingView);
             }
             routes
         } else {
-            return None;
+            return Err(AccessError::MissingView);
         };
         let closing = held.current.closing.get(stream).cloned();
-        let owners = routes.owners.get(stream)?.clone();
-        Some(Access {
+        let owners = routes
+            .owners
+            .get(stream)
+            .ok_or(AccessError::MissingStream)?
+            .clone();
+        Ok(Access {
             members: routes.members.clone(),
             owners,
             opening: held.current.opening.get(stream).cloned(),
