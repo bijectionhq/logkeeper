@@ -118,6 +118,12 @@ impl AdvanceFeed {
         self.generation = generation;
     }
 
+    pub(crate) fn has_source_work(&self, scope: &Scope) -> bool {
+        self.scopes
+            .get(scope)
+            .is_some_and(|state| !state.shards.is_empty())
+    }
+
     pub(crate) fn scope_high(&self, scope: &Scope) -> u64 {
         self.scopes.get(scope).map_or(0, |state| state.high)
     }

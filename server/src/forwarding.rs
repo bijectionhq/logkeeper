@@ -7,12 +7,11 @@ use std::{
 };
 
 use logkeeper_contract::{
-    AdvanceStream, BoxFuture, CellId, IdentityVerifier, KeeperId, Scope, SourceIncarnation,
-    root_digest,
+    AdvanceStream, BoxFuture, IdentityVerifier, KeeperId, Scope, SourceIncarnation,
 };
 use logkeeper_keeper::{SegmentStore, SourceCut, wall_us};
 use logkeeper_net::{Discovery, Transport};
-use logkeeper_proto::{KeeperHint, LeaseDirectory, Objects, hint_object_key};
+use logkeeper_proto::{LeaseDirectory, Objects};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
@@ -20,6 +19,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    membership::PoolDemand,
     metrics::{ForwardingLane, ForwardingMetrics},
     range_policy::{RangeProposal, RateWork},
 };
@@ -39,7 +39,6 @@ pub(crate) struct DirectoryDiscovery {
     objects: Arc<dyn Objects>,
     verifier: Arc<dyn IdentityVerifier>,
     leases: LeaseDirectory,
-    cell: CellId,
     members: std::sync::RwLock<Arc<[SourceIncarnation]>>,
 }
 
@@ -52,7 +51,6 @@ impl DirectoryDiscovery {
         Self {
             objects,
             verifier,
-            cell: scope.cell.clone(),
             leases: LeaseDirectory::new(scope),
             members: Default::default(),
         }
@@ -75,28 +73,12 @@ impl Discovery for DirectoryDiscovery {
                     })?;
                 members[at]
             };
-            let lease = self
-                .leases
-                .read(self.objects.as_ref(), self.verifier.as_ref(), member)
+            self.leases
+                .endpoint(self.objects.as_ref(), self.verifier.as_ref(), member)
                 .await
-                .map_err(|error| io::Error::other(format!("keeper directory lease: {error:?}")))?;
-            let Some((lease, None)) = lease else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "keeper has no source assignment",
-                ));
-            };
-            let hint = self
-                .objects
-                .get(&hint_object_key(self.cell.as_str(), keeper))
-                .await
-                .map_err(|error| io::Error::other(format!("keeper endpoint: {error:?}")))?;
-            hint.and_then(|(bytes, _)| KeeperHint::decode(&bytes))
-                .filter(|hint| {
-                    hint.keeper == keeper
-                        && root_digest(hint.address.as_bytes()) == lease.endpoint_digest
-                })
-                .map(|hint| hint.address)
+                .map_err(|error| {
+                    io::Error::other(format!("keeper directory admission: {error:?}"))
+                })?
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::NotFound,
@@ -110,12 +92,12 @@ impl Discovery for DirectoryDiscovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logkeeper_contract::{PoolId, Zone};
-    use logkeeper_proto::{HintState, KeeperLease, publish_hint};
+    use logkeeper_contract::{CellId, PoolId, Zone};
+    use logkeeper_proto::{Condition, HintState, KeeperHint, KeeperPresence, hint_object_key};
     use logkeeper_testkit::{MemoryHints, TestIdentities};
 
     #[tokio::test]
-    async fn forwarding_resolves_only_the_endpoint_authenticated_by_the_lease() {
+    async fn forwarding_resolves_only_the_endpoint_authenticated_by_keeper_presence() {
         let scope = Scope {
             cell: CellId::new("cell").unwrap(),
             pool: PoolId::new("pool").unwrap(),
@@ -135,44 +117,48 @@ mod tests {
         let objects = Arc::new(MemoryHints::new());
         let directory = DirectoryDiscovery::new(scope.clone(), objects.clone(), identities.clone());
         directory.set_members(&[member]);
-        LeaseDirectory::new(scope.clone())
-            .renew(
-                objects.as_ref(),
-                &signer,
-                identities.as_ref(),
-                KeeperLease {
-                    member,
-                    store_generation: 1,
-                    renewed_ms: 10,
-                    ttl_ms: 100,
-                    drift_ms: 1,
-                    endpoint_digest: root_digest(address.as_bytes()),
-                },
-            )
-            .await
-            .unwrap();
         let mut hint = KeeperHint::of(
             keeper,
             Zone::new("a").unwrap(),
-            "127.0.0.1:5449",
+            address,
             HintState::Active,
             110,
             1,
         );
-        publish_hint(objects.as_ref(), scope.cell.as_str(), &hint, 10, &mut 0)
-            .await
-            .unwrap();
-        assert_eq!(
-            directory.locate(keeper).await.unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-
-        hint.address = address.to_owned();
-        hint.expires_at_ms = 111;
-        publish_hint(objects.as_ref(), scope.cell.as_str(), &hint, 11, &mut 0)
+        let presence = KeeperPresence::publish(
+            objects.as_ref(),
+            &scope.cell,
+            hint.clone(),
+            1,
+            1,
+            10,
+            1,
+            &signer,
+            identities.as_ref(),
+        )
+        .await
+        .unwrap();
+        LeaseDirectory::new(scope.clone())
+            .admit(
+                objects.as_ref(),
+                &signer,
+                identities.as_ref(),
+                member,
+                &presence,
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(directory.locate(keeper).await.unwrap(), address);
+
+        let key = hint_object_key(scope.cell.as_str(), keeper);
+        let (_, tag) = objects.get(&key).await.unwrap().unwrap();
+        hint.address = "127.0.0.1:5449".to_owned();
+        objects
+            .put_if(&key, hint.bytes().unwrap().into(), Condition::Matches(tag))
+            .await
+            .unwrap();
+        assert!(directory.locate(keeper).await.is_err());
     }
 }
 
@@ -183,17 +169,30 @@ struct Drain {
     done: oneshot::Sender<()>,
 }
 
+enum RoutingChange {
+    Install(RoutingUpdate),
+    Idle(Scope),
+}
+
 pub(crate) struct RoutingPublisher {
     pub(crate) metrics: Arc<ForwardingMetrics>,
-    updates: mpsc::Sender<(RoutingUpdate, oneshot::Sender<()>)>,
+    updates: mpsc::Sender<(RoutingChange, oneshot::Sender<()>)>,
     proposals: Arc<Mutex<HashMap<Scope, RangeProposal>>>,
     drains: mpsc::Sender<Drain>,
 }
 
 impl RoutingPublisher {
     pub(crate) async fn publish(&self, update: RoutingUpdate) -> bool {
+        self.update(RoutingChange::Install(update)).await
+    }
+
+    pub(crate) async fn idle(&self, scope: Scope) {
+        self.update(RoutingChange::Idle(scope)).await;
+    }
+
+    async fn update(&self, change: RoutingChange) -> bool {
         let (installed, result) = oneshot::channel();
-        let applied = self.updates.send((update, installed)).await.is_ok() && result.await.is_ok();
+        let applied = self.updates.send((change, installed)).await.is_ok() && result.await.is_ok();
         if !applied {
             self.metrics.lane_failed(ForwardingLane::Dispatch);
         }
@@ -234,6 +233,7 @@ impl RoutingPublisher {
 pub(crate) fn start(
     store: Arc<SegmentStore>,
     metrics: Arc<ForwardingMetrics>,
+    demand: Arc<PoolDemand>,
     stop: CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
 ) -> RoutingPublisher {
@@ -246,7 +246,14 @@ pub(crate) fn start(
     let (drains, drain_requests) = mpsc::channel(BATCH);
     background.spawn(async move {
         let _ = stop
-            .run_until_cancelled(run(store, metrics, receive, proposals, drain_requests))
+            .run_until_cancelled(run(
+                store,
+                metrics,
+                demand,
+                receive,
+                proposals,
+                drain_requests,
+            ))
             .await;
         Ok(())
     });
@@ -261,7 +268,8 @@ pub(crate) fn start(
 async fn run(
     store: Arc<SegmentStore>,
     metrics: Arc<ForwardingMetrics>,
-    mut updates: mpsc::Receiver<(RoutingUpdate, oneshot::Sender<()>)>,
+    demand: Arc<PoolDemand>,
+    mut updates: mpsc::Receiver<(RoutingChange, oneshot::Sender<()>)>,
     proposals: Arc<Mutex<HashMap<Scope, RangeProposal>>>,
     mut drains: mpsc::Receiver<Drain>,
 ) {
@@ -273,11 +281,21 @@ async fn run(
         let deadline = rate_work.deadline();
         tokio::select! {
             update = updates.recv() => {
-                let Some((update, installed)) = update else { return };
-                if let Some(view) = views::install(&mut views, update, &store, &metrics, &capacity) {
-                    let now = wall_us();
-                    for route in view.streams.values().filter(|route| route.local_owner) {
-                        rate_work.at(route.stream.clone(), now);
+                let Some((change, installed)) = update else {
+                    return;
+                };
+                match change {
+                    RoutingChange::Install(update) => {
+                        if let Some(view) = views::install(&mut views, update, &store, &metrics, &capacity) {
+                            let now = wall_us();
+                            for route in view.streams.values().filter(|route| route.local_owner) {
+                                rate_work.at(route.stream.clone(), now);
+                            }
+                        }
+                    }
+                    RoutingChange::Idle(scope) => {
+                        views.remove(&scope);
+                        rate_work.remove_scope(&scope);
                     }
                 }
                 let _ = installed.send(());
@@ -294,7 +312,7 @@ async fn run(
             }
             () = dispatch::due(&store, deadline) => {
                 dispatch::run_turn(
-                    &store, &mut views, &metrics, &mut rate_work, &proposals, &retry, &capacity,
+                    &store, &mut views, &metrics, &demand, &mut rate_work, &proposals, &retry, &capacity,
                 );
             }
         }

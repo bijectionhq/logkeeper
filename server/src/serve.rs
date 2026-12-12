@@ -19,7 +19,11 @@ use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::Config, forwarding, hints, membership::Membership, metrics, service::KeeperService,
+    config::Config,
+    forwarding, hints,
+    membership::{Membership, PoolDemand},
+    metrics,
+    service::KeeperService,
 };
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -56,7 +60,7 @@ impl Config {
         start_hold_release(&segments, &stop, &mut background);
         start_drain_signal(&segments, &stop, &mut background)?;
         let forwarding_metrics = Arc::new(metrics::ForwardingMetrics::default());
-        start_hints(
+        let demand = start_hints(
             &self,
             &cell,
             &reloading,
@@ -76,7 +80,10 @@ impl Config {
             &mut background,
         );
 
-        let service = Arc::new(KeeperService(segments)) as Arc<dyn SegmentService>;
+        let service = Arc::new(KeeperService {
+            store: segments,
+            demand,
+        }) as Arc<dyn SegmentService>;
         accept_connections(
             &listener,
             &reloading,
@@ -302,23 +309,24 @@ async fn start_hints(
     forwarding_metrics: &Arc<metrics::ForwardingMetrics>,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
-) -> io::Result<()> {
+) -> io::Result<Option<Arc<PoolDemand>>> {
     if let Some(hints) = config.hints.clone() {
         use hints::{Advertiser, FileObjects};
         use logkeeper_net::S3Objects;
-        enum Destination {
-            S3(Arc<S3Objects>),
-            Directory(std::path::PathBuf),
-        }
-        let (destination, address) = match (&hints.bucket, &hints.directory, hints.advertise) {
+        let (objects, address, local): (Arc<dyn logkeeper_proto::Objects>, _, _) = match (
+            &hints.bucket,
+            &hints.directory,
+            hints.advertise,
+        ) {
             (Some(bucket), None, Some(address)) => {
                 let bucket = bucket
                     .strip_prefix("s3://")
                     .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
                     .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
                 (
-                    Destination::S3(Arc::new(S3Objects::from_env_default_https(bucket.to_owned()).await)),
+                    Arc::new(S3Objects::from_env_default_https(bucket.to_owned()).await),
                     address,
+                    false,
                 )
             }
             (None, Some(directory), None) => {
@@ -329,8 +337,9 @@ async fn start_hints(
                     ));
                 }
                 (
-                    Destination::Directory(directory.clone()),
+                    Arc::new(FileObjects(directory.clone())),
                     address.to_string(),
+                    true,
                 )
             }
             _ => {
@@ -340,63 +349,94 @@ async fn start_hints(
             }
         };
         let keeper = KeeperId(identity.node().0);
+        let drift_ms = config
+            .advance_directory
+            .as_ref()
+            .map_or(0, |directory| directory.drift_ms);
         let mut advertiser = Advertiser {
-            cell: hints.cell,
+            cell: cell.clone(),
             keeper,
             zone: config.zone.clone(),
             address,
             ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
+            drift_ms,
             capacity: config.capacity,
             depth: 0,
         };
         let period = Duration::from_millis(advertiser.ttl_ms / 3);
-        if let Some(directory) = config.advance_directory.clone() {
-            let objects: Arc<dyn logkeeper_proto::Objects> = match &destination {
-                Destination::Directory(path) => Arc::new(FileObjects(path.clone())),
-                Destination::S3(store) => store.clone(),
-            };
+        if drift_ms >= advertiser.ttl_ms {
+            return Err(invalid(
+                "keeper clock drift must be shorter than the advertisement TTL",
+            ));
+        }
+        let demand = config
+            .advance_directory
+            .as_ref()
+            .map(|config| PoolDemand::new(config, cell))
+            .transpose()?;
+        if let Some(demand) = &demand {
             let routing = forwarding::start(
                 segments.clone(),
                 forwarding_metrics.clone(),
+                demand.clone(),
                 stop.clone(),
                 background,
             );
-            let mut membership =
-                Membership::open(directory, objects, cell, keeper, identity.clone(), routing)?;
-            let segments = Arc::clone(segments);
+            let membership = Membership::open(
+                objects.clone(),
+                keeper,
+                identity.clone(),
+                demand.clone(),
+                routing,
+                segments,
+            )?;
+            let segments = segments.clone();
             let stop = stop.clone();
-            let endpoint_digest = logkeeper_contract::root_digest(advertiser.address.as_bytes());
-            let ttl_ms = advertiser.ttl_ms;
             background.spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = stop.cancelled() => return Ok(()),
-                        () = membership.renew(&segments, endpoint_digest, ttl_ms) => {}
-                    }
-                    tokio::select! {
-                        () = stop.cancelled() => return Ok(()),
-                        () = tokio::time::sleep(period) => {}
-                    }
-                }
+                let _ = stop
+                    .run_until_cancelled(membership.run(&segments, period))
+                    .await;
+                Ok(())
             });
         }
         let segments = Arc::clone(segments);
         let stop = stop.clone();
+        let identity = identity.clone();
         background.spawn(async move {
             loop {
                 let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
-                let result = match &destination {
-                    Destination::Directory(directory) => {
-                        let hint = advertiser.hint(&segments, now_ms);
-                        hints::publish_local(directory, &advertiser.cell, &hint, now_ms).await
-                    }
-                    Destination::S3(store) => advertiser
-                        .round(store.as_ref(), &segments, now_ms)
+                let result = if local {
+                    let runtime = tokio::runtime::Handle::current();
+                    let objects = objects.clone();
+                    let segments = segments.clone();
+                    let identity = identity.clone();
+                    let (returned, result) = tokio::task::spawn_blocking(move || {
+                        let result = runtime.block_on(advertiser.round(
+                            objects.as_ref(),
+                            &segments,
+                            now_ms,
+                            identity.as_ref(),
+                            identity.as_ref(),
+                        ));
+                        (advertiser, result)
+                    })
+                    .await
+                    .map_err(io::Error::other)?;
+                    advertiser = returned;
+                    result
+                } else {
+                    advertiser
+                        .round(
+                            objects.as_ref(),
+                            &segments,
+                            now_ms,
+                            identity.as_ref(),
+                            identity.as_ref(),
+                        )
                         .await
-                        .map_err(|error| io::Error::other(format!("{error:?}"))),
                 };
                 if let Err(error) = result {
-                    eprintln!("logkeeper keeper: hint renewal failed: {error}");
+                    eprintln!("logkeeper keeper: hint renewal failed: {error:?}");
                 }
                 tokio::select! {
                     () = stop.cancelled() => return Ok::<_, io::Error>(()),
@@ -404,10 +444,12 @@ async fn start_hints(
                 }
             }
         });
-    } else if config.advance_directory.is_some() {
+        return Ok(demand);
+    }
+    if config.advance_directory.is_some() {
         return Err(invalid("advance_directory requires keeper hints"));
     }
-    Ok(())
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]

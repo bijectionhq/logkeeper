@@ -1640,10 +1640,10 @@ mutation-controls: overwrite a staged delta after losing a create, publish befor
 ## LKVIEW-LEASE Incarnation leases fence source numbering
 
 status: written 5d3589e602f8ef01efb75672de96e725188b08d1
-files: proto/src/directory/{view,view_chain,view_lease}.rs; keeper/src/store/{source_lease,source_wal}.rs; server/src/membership.rs
-obligation: A lease binds one scope, source incarnation, and durable store generation. Renewal and fencing compete on one conditional write. A completed drain supplies the source's signature. An absence fence waits for deadline plus drift plus three times TTL. Every removal references a prior fence, and every join uses its own epoch in a new incarnation. Assigning a sequence, including a retention gap position, requires the current incarnation's unexpired local lease. A stale renewal or wall rollback cannot restore an ended numbering window. Numbered entries remain replayable after expiry while reserved evidence is retained.
-maps-to: `LeaseDirectory`, `Membership::renew`, `SourceLeases`, `StreamWal::{stage,advance_floor}`.
-mutation-controls: renew through a successful fence, omit the drift or flap window, reuse a removed incarnation, change the store generation in a renewal, reassign a position after expiry, or delay Append on a lease lookup.
+files: proto/src/presence.rs; proto/src/directory/{view,view_chain,view_lease}.rs; keeper/src/store/{source_lease,source_wal}.rs; server/src/membership.rs
+obligation: An admission binds one scope and source incarnation to a keeper session and durable store generation. Numbering requires both the current view and the confirmed, unexpired keeper advertisement. Renewal and expiry fencing compete on the same keeper advertisement CAS. Expiry waits for deadline plus drift plus three times TTL. Rotation retains the old fence before replacing the advertisement. A completed scoped drain supplies the source's signature. Every removal references a prior fence, and every join uses its own epoch. A stale advertisement or wall rollback cannot restore an ended numbering window. Numbered entries remain replayable while reserved evidence is retained.
+maps-to: `KeeperPresence::{publish,fence_expired}`; `LeaseDirectory::{admit,current_lease,complete_drain}`; `PoolView::refresh`; `SourceLeases`; `StreamWal::{stage,advance_floor}`.
+mutation-controls: renew through a successful fence, omit the drift or flap window, rotate without retaining the prior fence, reuse a removed admission, change the store generation in a renewal, reassign a position after expiry, or delay Append on a presence lookup.
 
 ## LKVIEW-PROPOSE Settle a view proposal at its explicit base
 
@@ -1723,7 +1723,7 @@ mutation-controls: keep assigning after observing own removal, match the replace
 
 status: written 272ef32f34808bac5779818f003ab28b74e6e7e7
 files: keeper/src/store/{source_lease,wal,checkpoint}.rs; server/src/membership.rs
-obligation: Sync the incarnation and store binding before giving it local numbering authority. A reopen recovers only the identity. Before applying a verified prefix, membership revokes a recovered incarnation absent from the prefix, or records that it is still a member. A recovered member needs a successful renewal to gain numbering authority. Catch-up follows the same rule until the follower reaches the current view.
+obligation: Sync the incarnation and store binding before giving it local numbering authority. A reopen recovers only the identity. Before applying a verified prefix, membership revokes a recovered incarnation absent from the prefix, or records that it is still a member. A recovered member needs a confirmed live advertisement from the admitted keeper session to gain numbering authority. Catch-up follows the same rule until the follower reaches the current view.
 maps-to: `SourceLeases::{recorded,observe,install}`; `refresh_source_view`; `fence_departed`.
 mutation-controls: omit the durable record, restore active numbering authority on reopen, skip the recovered incarnation in the observer, activate it before renewal, or accept a source lease for another scope or WAL generation.
 

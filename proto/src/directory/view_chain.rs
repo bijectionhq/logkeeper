@@ -281,7 +281,10 @@ impl ViewFollower {
             let Some((lease, fence)) = leases.read(objects, verifier, member).await? else {
                 return Err(invalid("joining keeper has no lease"));
             };
-            if fence.is_some_and(|at| at <= delta.signed_ms) || !lease.assigns_at(delta.signed_ms) {
+            if fence.is_some_and(|at| at <= delta.signed_ms)
+                || delta.signed_ms < lease.renewed_ms
+                || !lease.assigns_at(delta.signed_ms)
+            {
                 return Err(invalid("joining keeper was outside its lease"));
             }
         }

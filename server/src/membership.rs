@@ -1,17 +1,24 @@
-//! Pool membership follows the signed directory. Pool leases fence source
-//! advancement independently of placement hints and append admission.
+//! Follow pool views on demand. All source numbering borrows the keeper's
+//! signed placement window; the directory records admissions and departures.
 
-use std::{io, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use logkeeper_contract::{
-    CellId, Digest32, IdentitySigner, IdentityVerifier, KeeperId, Scope, SourceIncarnation,
+    CellId, IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SourceIncarnation,
 };
 use logkeeper_keeper::SegmentStore;
 use logkeeper_net::{ReloadingIdentity, Transport, connect};
 use logkeeper_proto::{
-    KeeperLease, LeaseDirectory, Objects, RangeId, RegisterError, ViewChanges, ViewFollower,
+    KeeperPresence, LeaseDirectory, Objects, RangeId, RegisterError, ViewChanges, ViewFollower,
     ViewSnapshot, ViewUpdate,
 };
+use tokio::{sync::Notify, time::Instant};
 
 use crate::{
     config::AdvanceDirectoryConfig,
@@ -19,12 +26,81 @@ use crate::{
     metrics::{ForwardingLane, ForwardingMetrics},
 };
 
+/// A configured pool wakes on durable source work or authenticated discovery.
+pub(crate) struct PoolDemand {
+    cell: CellId,
+    allowed: BTreeSet<PoolId>,
+    work: Mutex<Demand>,
+    ready: Notify,
+}
+
+#[derive(Default)]
+struct Demand {
+    active: BTreeSet<PoolId>,
+    pending: BTreeSet<PoolId>,
+    last_request: HashMap<PoolId, Instant>,
+}
+
+impl PoolDemand {
+    pub(crate) fn new(config: &AdvanceDirectoryConfig, cell: &CellId) -> io::Result<Arc<Self>> {
+        let allowed: BTreeSet<_> = config.pools.iter().cloned().collect();
+        if allowed.is_empty() || allowed.iter().any(PoolId::is_reserved) {
+            return Err(invalid("advance_directory requires application pools"));
+        }
+        Ok(Arc::new(Self {
+            cell: cell.clone(),
+            allowed,
+            work: Mutex::default(),
+            ready: Notify::new(),
+        }))
+    }
+
+    pub(crate) fn request(&self, scope: &Scope) {
+        if scope.cell != self.cell || !self.allowed.contains(&scope.pool) {
+            return;
+        }
+        let mut work = self.work.lock().expect("pool demand");
+        work.last_request.insert(scope.pool.clone(), Instant::now());
+        if work.active.insert(scope.pool.clone()) {
+            work.pending.insert(scope.pool.clone());
+            self.ready.notify_one();
+        }
+    }
+
+    fn take(&self) -> BTreeSet<PoolId> {
+        std::mem::take(&mut self.work.lock().expect("pool demand").pending)
+    }
+
+    fn recent(&self, pool: &PoolId) -> bool {
+        self.work
+            .lock()
+            .expect("pool demand")
+            .last_request
+            .get(pool)
+            .is_some_and(|last| last.elapsed() < crate::forwarding::HANDOFF_GRACE)
+    }
+
+    fn retire(&self, pool: &PoolId) -> bool {
+        let mut work = self.work.lock().expect("pool demand");
+        if work
+            .last_request
+            .get(pool)
+            .is_some_and(|last| last.elapsed() < crate::forwarding::HANDOFF_GRACE)
+        {
+            return false;
+        }
+        work.last_request.remove(pool);
+        work.active.remove(pool);
+        true
+    }
+}
+
 pub(crate) struct Membership {
     objects: Arc<dyn Objects>,
-    views: Vec<PoolView>,
+    views: HashMap<PoolId, PoolView>,
     identity: Arc<ReloadingIdentity>,
     keeper: KeeperId,
-    drift_ms: u64,
+    demand: Arc<PoolDemand>,
     routing: RoutingPublisher,
 }
 
@@ -39,127 +115,135 @@ struct PoolView {
     identity_revision: u64,
     discovery: Arc<DirectoryDiscovery>,
     transport: Arc<dyn Transport>,
+    keep_until: Instant,
+    recovering: bool,
 }
 
 impl Membership {
     pub(crate) fn open(
-        config: AdvanceDirectoryConfig,
         objects: Arc<dyn Objects>,
-        cell: &CellId,
         keeper: KeeperId,
         identity: Arc<ReloadingIdentity>,
+        demand: Arc<PoolDemand>,
         routing: RoutingPublisher,
+        store: &SegmentStore,
     ) -> io::Result<Self> {
-        let pools: std::collections::BTreeSet<_> = config.pools.into_iter().collect();
-        if pools.is_empty() || pools.iter().any(|pool| pool.is_reserved()) {
-            return Err(invalid("advance_directory requires application pools"));
-        }
-        let views = pools
-            .into_iter()
-            .map(|pool| {
-                PoolView::new(
-                    Scope {
-                        cell: cell.clone(),
-                        pool,
-                    },
-                    &objects,
-                    &identity,
-                )
-            })
-            .collect();
-        Ok(Self {
+        let mut this = Self {
             objects,
-            views,
+            views: HashMap::new(),
             identity,
             keeper,
-            drift_ms: config.drift_ms,
+            demand,
             routing,
-        })
+        };
+        // One startup pass to recover assigned routes and retained source
+        // work before any traffic. Dormant configured scopes open no follower.
+        for pool in this.demand.allowed.clone() {
+            let scope = this.scope(pool);
+            if store.has_source_work(&scope) {
+                this.demand.request(&scope);
+            } else if store.recorded_source_lease(&scope)?.is_some() {
+                this.demand
+                    .work
+                    .lock()
+                    .expect("pool demand")
+                    .active
+                    .insert(scope.pool.clone());
+                this.activate(scope, true);
+            }
+        }
+        Ok(this)
     }
 
-    pub(crate) async fn renew(
-        &mut self,
-        store: &SegmentStore,
-        endpoint_digest: Digest32,
-        ttl_ms: u64,
-    ) {
-        let identity = self.identity.as_ref();
-        let mut changes = std::collections::HashMap::new();
-        for proposal in self.routing.proposals() {
-            changes.insert(proposal.scope, (proposal.view, proposal.changes));
+    fn scope(&self, pool: PoolId) -> Scope {
+        Scope {
+            cell: self.demand.cell.clone(),
+            pool,
         }
-        for view in &mut self.views {
-            let hint = KeeperLease {
-                member: SourceIncarnation {
-                    keeper: self.keeper,
-                    incarnation: 0,
-                },
-                store_generation: 0,
-                renewed_ms: 0,
-                ttl_ms,
-                drift_ms: self.drift_ms,
-                endpoint_digest,
-            };
-            match view
-                .renew(
-                    self.objects.as_ref(),
-                    identity,
-                    store,
-                    hint,
-                    &self.routing.metrics,
-                )
-                .await
-            {
-                Ok(()) => {}
+    }
+
+    fn activate(&mut self, scope: Scope, recovering: bool) {
+        self.views
+            .entry(scope.pool.clone())
+            .or_insert_with(|| PoolView::new(scope, &self.objects, &self.identity, recovering));
+    }
+
+    pub(crate) async fn run(mut self, store: &SegmentStore, period: Duration) {
+        loop {
+            for pool in self.demand.take() {
+                self.activate(self.scope(pool), false);
+            }
+            if self.views.is_empty() {
+                self.demand.ready.notified().await;
+                continue;
+            }
+            self.refresh(store).await;
+            tokio::select! {
+                () = self.demand.ready.notified() => {}
+                () = tokio::time::sleep(period) => {}
+            }
+        }
+    }
+
+    async fn refresh(&mut self, store: &SegmentStore) {
+        let identity = self.identity.as_ref();
+        let objects = self.objects.as_ref();
+        let presence =
+            match KeeperPresence::read(objects, &self.demand.cell, self.keeper, identity).await {
+                Ok(presence) => presence,
                 Err(error) => {
                     self.routing.metrics.lease_failed(&error);
-                    eprintln!(
-                        "logkeeper keeper: directory renewal failed for {}: {error:?}",
-                        view.scope.pool
-                    );
+                    return;
                 }
-            }
-            if let Some((epoch, change)) = changes.remove(&view.scope)
-                && view.installed.is_some()
-                && view.chain.position().epoch == epoch
-            {
-                match view
-                    .propose(self.objects.as_ref(), identity, store, wall_ms(), change)
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(error) => {
-                        self.routing.metrics.lane_failed(ForwardingLane::Range);
-                        eprintln!(
-                            "logkeeper keeper: range proposal for {}: {error:?}",
-                            view.scope.pool
-                        );
-                    }
-                }
-            }
-            view.publish(&self.routing, identity, store).await;
-            match view
-                .finish_drain(
-                    self.objects.as_ref(),
-                    identity,
-                    store,
-                    &self.routing,
-                    wall_ms(),
+            };
+        let mut proposals: HashMap<_, _> = self
+            .routing
+            .proposals()
+            .into_iter()
+            .map(|proposal| (proposal.scope, (proposal.view, proposal.changes)))
+            .collect();
+        let routing = &self.routing;
+        let mut turns = FuturesUnordered::new();
+        for view in self.views.values_mut() {
+            let proposal = proposals.remove(&view.scope);
+            let presence = presence.as_ref();
+            let requested = self.demand.recent(&view.scope.pool);
+            turns.push(async move {
+                view.turn(
+                    objects, identity, store, presence, routing, proposal, requested,
                 )
-                .await
-            {
-                Ok(()) => {}
-                Err(error) => {
-                    self.routing.metrics.lane_failed(ForwardingLane::Source);
-                    eprintln!("logkeeper keeper: drain for {}: {error:?}", view.scope.pool)
-                }
+                .await;
+            });
+        }
+        while turns.next().await.is_some() {}
+        drop(turns);
+
+        let idle: Vec<_> = self
+            .views
+            .values()
+            .filter(|view| view.idle(store))
+            .map(|view| view.scope.clone())
+            .collect();
+        for scope in idle {
+            if !self.demand.retire(&scope.pool) {
+                continue;
+            }
+            self.routing.idle(scope.clone()).await;
+            self.views.remove(&scope.pool);
+            if store.has_source_work(&scope) && !store.draining() {
+                self.demand.request(&scope);
             }
         }
     }
 }
 
 impl PoolView {
-    fn new(scope: Scope, objects: &Arc<dyn Objects>, identity: &Arc<ReloadingIdentity>) -> Self {
+    fn new(
+        scope: Scope,
+        objects: &Arc<dyn Objects>,
+        identity: &Arc<ReloadingIdentity>,
+        recovering: bool,
+    ) -> Self {
         let verifier: Arc<dyn logkeeper_contract::IdentityVerifier> = identity.clone();
         let discovery = Arc::new(DirectoryDiscovery::new(
             scope.clone(),
@@ -179,6 +263,69 @@ impl PoolView {
             identity_revision,
             discovery,
             transport,
+            keep_until: Instant::now() + crate::forwarding::HANDOFF_GRACE,
+            recovering,
+        }
+    }
+
+    fn idle(&self, store: &SegmentStore) -> bool {
+        !self.recovering
+            && self.installed.is_none()
+            && !self
+                .chain
+                .current()
+                .members
+                .iter()
+                .any(|member| member.keeper == KeeperId(self.transport.node_id().0))
+            && self.drain.is_none()
+            && Instant::now() >= self.keep_until
+            && (!store.has_source_work(&self.scope) || store.draining())
+    }
+
+    async fn turn(
+        &mut self,
+        objects: &dyn Objects,
+        identity: &ReloadingIdentity,
+        store: &SegmentStore,
+        presence: Option<&KeeperPresence>,
+        routing: &RoutingPublisher,
+        proposal: Option<(u64, ViewChanges)>,
+        requested: bool,
+    ) {
+        let was_installed = self.installed.is_some();
+        if let Err(error) = self
+            .refresh(objects, identity, store, presence, requested)
+            .await
+        {
+            routing.metrics.lease_failed(&error);
+            eprintln!(
+                "logkeeper keeper: directory refresh for {}: {error:?}",
+                self.scope.pool
+            );
+        }
+        if was_installed && self.installed.is_none() {
+            self.keep_until = Instant::now() + crate::forwarding::HANDOFF_GRACE;
+        }
+        if let Some((epoch, change)) = proposal
+            && self.installed.is_some()
+            && self.chain.position().epoch == epoch
+            && let Err(error) = self
+                .propose(objects, identity, store, wall_ms(), change)
+                .await
+        {
+            routing.metrics.lane_failed(ForwardingLane::Range);
+            eprintln!(
+                "logkeeper keeper: range proposal for {}: {error:?}",
+                self.scope.pool
+            );
+        }
+        self.publish(routing, identity, store).await;
+        if let Err(error) = self
+            .finish_drain(objects, identity, store, routing, wall_ms())
+            .await
+        {
+            routing.metrics.lane_failed(ForwardingLane::Source);
+            eprintln!("logkeeper keeper: drain for {}: {error:?}", self.scope.pool);
         }
     }
 
@@ -290,6 +437,7 @@ impl PoolView {
                     };
                     self.propose(objects, identity, store, now_ms, changes)
                         .await?;
+                    self.keep_until = Instant::now() + crate::forwarding::HANDOFF_GRACE;
                     return Ok(());
                 }
                 Err(TryRecvError::Empty) => return Ok(()),
@@ -305,13 +453,13 @@ impl PoolView {
         Ok(())
     }
 
-    async fn renew(
+    async fn refresh(
         &mut self,
         objects: &dyn Objects,
         identity: &ReloadingIdentity,
         store: &SegmentStore,
-        mut lease: KeeperLease,
-        metrics: &ForwardingMetrics,
+        presence: Option<&KeeperPresence>,
+        requested: bool,
     ) -> Result<(), RegisterError> {
         let update = refresh_source_view(
             &mut self.chain,
@@ -325,7 +473,8 @@ impl PoolView {
         if update == ViewUpdate::CatchingUp {
             return Ok(());
         }
-        let keeper = lease.member.keeper;
+        self.recovering = false;
+        let keeper = KeeperId(identity.node().0);
         let current = self
             .chain
             .current()
@@ -333,102 +482,75 @@ impl PoolView {
             .binary_search_by_key(&keeper, |member| member.keeper)
             .ok()
             .map(|at| self.chain.current().members[at]);
-        lease.store_generation = store
-            .outbox_origin(&self.scope)
-            .map_err(register_error)?
-            .incarnation;
-        // A slow view fetch or renewal of another configured pool must not
-        // consume this pool's numbering interval before it is issued.
-        lease.renewed_ms = wall_ms();
+        let now_ms = wall_ms();
+
         if let Some(member) = current {
-            lease.member = member;
-            match self
-                .leases
-                .renew(objects, identity, identity, lease.clone())
-                .await
-            {
-                Ok(()) => {
-                    store
-                        .install_source_lease(self.scope.clone(), lease.clone())
-                        .map_err(store_error)?;
-                    self.installed = Some(member);
-                }
-                Err(RegisterError::Lost) => {
-                    metrics.lease_failed(&RegisterError::Lost);
-                    if self
-                        .leases
-                        .read(objects, identity, member)
-                        .await?
-                        .is_some_and(|(_, fence)| fence.is_some())
-                    {
-                        store.fence_source_lease(&self.scope, member);
-                        let changes = ViewChanges {
-                            remove: vec![member],
-                            ..ViewChanges::default()
-                        };
-                        self.propose(objects, identity, store, lease.renewed_ms, changes)
-                            .await?;
-                        return Ok(());
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-            self.remove_expired(objects, identity, store, member, lease.renewed_ms)
-                .await?;
-        } else {
-            if store.draining() && store.live() == 0 {
-                return Ok(());
-            }
-            let epoch = self
-                .chain
-                .position()
-                .epoch
-                .checked_add(1)
-                .ok_or_else(|| register_error(invalid("view epoch exhausted")))?;
-            lease.member.incarnation =
-                (u128::from(epoch) << 64) | (uuid::Uuid::new_v4().as_u128() & u128::from(u64::MAX));
-            self.leases
-                .renew(objects, identity, identity, lease.clone())
-                .await?;
-            let mut changes = ViewChanges {
-                join: vec![lease.member],
-                ..ViewChanges::default()
-            };
-            if epoch == 1 {
-                changes.open.push(RangeId {
-                    bounds: Default::default(),
-                    birth: epoch,
-                });
-            }
-            if self
-                .propose(objects, identity, store, lease.renewed_ms, changes)
-                .await?
-            {
-                // A helper may have advanced the head again before our CAS.
-                let update = refresh_source_view(
-                    &mut self.chain,
-                    objects,
-                    identity,
-                    store,
-                    &self.scope,
-                    &mut self.installed,
-                )
-                .await?;
-                if update != ViewUpdate::CatchingUp
-                    && self
-                        .chain
-                        .current()
-                        .members
-                        .binary_search(&lease.member)
-                        .is_ok()
+            if let Some(presence) = presence.filter(|presence| presence.assigns_at(now_ms)) {
+                match self
+                    .leases
+                    .current_lease(objects, identity, member, presence)
+                    .await
                 {
-                    let member = lease.member;
-                    store
-                        .install_source_lease(self.scope.clone(), lease)
-                        .map_err(store_error)?;
-                    self.installed = Some(member);
+                    Ok(lease) => {
+                        store
+                            .install_source_lease(self.scope.clone(), lease)
+                            .map_err(store_error)?;
+                        self.installed = Some(member);
+                    }
+                    // A fence or session change cannot extend this assignment.
+                    Err(RegisterError::Lost) => {}
+                    Err(error) => return Err(error),
                 }
             }
+            return self
+                .remove_expired(objects, identity, store, member, now_ms)
+                .await;
+        }
+        let Some(presence) = presence.filter(|presence| presence.assigns_at(now_ms)) else {
+            return Ok(());
+        };
+        if (store.draining() && store.live() == 0)
+            || !(requested || store.has_source_work(&self.scope))
+        {
+            return Ok(());
+        }
+        let epoch = self
+            .chain
+            .position()
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| register_error(invalid("view epoch exhausted")))?;
+        let member = SourceIncarnation {
+            keeper,
+            incarnation: (u128::from(epoch) << 64)
+                | (uuid::Uuid::new_v4().as_u128() & u128::from(u64::MAX)),
+        };
+        self.leases
+            .admit(objects, identity, identity, member, presence, now_ms)
+            .await?;
+        let mut changes = ViewChanges {
+            join: vec![member],
+            ..ViewChanges::default()
+        };
+        if epoch == 1 {
+            changes.open.push(RangeId {
+                bounds: Default::default(),
+                birth: epoch,
+            });
+        }
+        if self
+            .propose(objects, identity, store, now_ms, changes)
+            .await?
+            && self.chain.current().members.binary_search(&member).is_ok()
+        {
+            let lease = self
+                .leases
+                .current_lease(objects, identity, member, presence)
+                .await?;
+            store
+                .install_source_lease(self.scope.clone(), lease)
+                .map_err(store_error)?;
+            self.installed = Some(member);
         }
         Ok(())
     }
@@ -573,7 +695,60 @@ mod tests {
     use crate::hints::FileObjects;
     use logkeeper_contract::{AdvanceStream, PoolId, Zone};
     use logkeeper_keeper::{KeeperIdentity, StoreSettings};
+    use logkeeper_proto::{HintState, KeeperHint, KeeperLease};
     use logkeeper_testkit::TestIdentities;
+
+    async fn publish(
+        objects: &dyn Objects,
+        scope: &Scope,
+        signer: &dyn IdentitySigner,
+        verifier: &dyn IdentityVerifier,
+        lease: &KeeperLease,
+    ) -> KeeperPresence {
+        let hint = KeeperHint::of(
+            lease.member.keeper,
+            Zone::new("a").unwrap(),
+            "127.0.0.1:5448",
+            HintState::Active,
+            lease.deadline_ms(),
+            1,
+        );
+        KeeperPresence::publish(
+            objects,
+            &scope.cell,
+            hint,
+            1,
+            lease.store_generation,
+            lease.renewed_ms,
+            lease.drift_ms,
+            signer,
+            verifier,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn admit(
+        directory: &LeaseDirectory,
+        objects: &dyn Objects,
+        scope: &Scope,
+        signer: &dyn IdentitySigner,
+        verifier: &dyn IdentityVerifier,
+        lease: &KeeperLease,
+    ) {
+        let presence = publish(objects, scope, signer, verifier, lease).await;
+        directory
+            .admit(
+                objects,
+                signer,
+                verifier,
+                lease.member,
+                &presence,
+                lease.renewed_ms,
+            )
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn first_refresh_fences_the_persisted_incarnation_after_restart() {
@@ -621,12 +796,8 @@ mod tests {
             renewed_ms: 1,
             ttl_ms: 60_000,
             drift_ms: 1,
-            endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
         };
-        directory
-            .renew(&objects, &signer, &identities, lease.clone())
-            .await
-            .unwrap();
+        admit(&directory, &objects, &scope, &signer, &identities, &lease).await;
         let mut writer = ViewFollower::new(scope.clone());
         let birth = ViewChanges {
             join: vec![lease.member],
@@ -674,10 +845,7 @@ mod tests {
             renewed_ms: 9,
             ..lease
         };
-        directory
-            .renew(&objects, &signer, &identities, renewed.clone())
-            .await
-            .unwrap();
+        publish(&objects, &scope, &signer, &identities, &renewed).await;
         store
             .install_source_lease(scope.clone(), renewed.clone())
             .unwrap();
@@ -752,10 +920,15 @@ mod tests {
             renewed_ms: 10,
             ..renewed
         };
-        directory
-            .renew(&objects, &signer, &identities, replacement.clone())
-            .await
-            .unwrap();
+        admit(
+            &directory,
+            &objects,
+            &scope,
+            &signer,
+            &identities,
+            &replacement,
+        )
+        .await;
         let rejoin = ViewChanges {
             join: vec![replacement.member],
             ..ViewChanges::default()
@@ -833,12 +1006,8 @@ mod tests {
             renewed_ms: 1,
             ttl_ms: 60_000,
             drift_ms: 1,
-            endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
         };
-        directory
-            .renew(&objects, &signer, &identities, lease.clone())
-            .await
-            .unwrap();
+        admit(&directory, &objects, &scope, &signer, &identities, &lease).await;
         let mut writer = ViewFollower::new(scope.clone());
         let base = writer.position();
         let birth = ViewChanges {
@@ -913,10 +1082,15 @@ mod tests {
             renewed_ms: 3,
             ..lease.clone()
         };
-        directory
-            .renew(&objects, &signer, &identities, replacement.clone())
-            .await
-            .unwrap();
+        admit(
+            &directory,
+            &objects,
+            &scope,
+            &signer,
+            &identities,
+            &replacement,
+        )
+        .await;
         let base = writer.position();
         let rejoin = ViewChanges {
             join: vec![replacement.member],

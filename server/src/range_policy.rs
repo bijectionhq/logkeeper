@@ -46,6 +46,18 @@ impl RateWork {
         self.queue.insert(key, stream);
     }
 
+    pub(crate) fn remove_scope(&mut self, scope: &Scope) {
+        let queue = &mut self.queue;
+        self.pending.retain(|stream, key| {
+            if &stream.scope == scope {
+                queue.remove(key);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub(crate) fn take(&mut self, now: i64, limit: usize) -> Vec<AdvanceStream> {
         let mut streams = Vec::new();
         for _ in 0..limit {

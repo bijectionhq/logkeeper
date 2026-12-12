@@ -123,33 +123,8 @@ pub async fn join_leaf(
     Ok(None)
 }
 
-/// Write the keeper's stable advertisement before publishing its placement snapshot.
-async fn put_hint(
-    objects: &dyn Objects,
-    cell: &str,
-    hint: &KeeperHint,
-) -> Result<(), RegisterError> {
-    let key = hint_object_key(cell, hint.keeper);
-    let bytes = Bytes::from(
-        hint.bytes()
-            .ok_or_else(|| RegisterError::Failed("hint exceeds wire bounds".into()))?,
-    );
-    for _ in 0..MEMBERS_ATTEMPTS {
-        let condition = match objects.get(&key).await? {
-            Some((_, tag)) => Condition::Matches(tag),
-            None => Condition::Absent,
-        };
-        match objects.put_if(&key, bytes.clone(), condition).await {
-            Ok(_) => return Ok(()),
-            Err(RegisterError::Lost | RegisterError::Busy) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(RegisterError::Lost)
-}
-
-/// Write the keeper advertisement and refresh the placement index.
-pub async fn publish_hint(
+/// Refresh a placement leaf with the advertisement already published by the keeper.
+pub async fn index_hint(
     objects: &dyn Objects,
     cell: &str,
     hint: &KeeperHint,
@@ -157,7 +132,6 @@ pub async fn publish_hint(
     depth: &mut u32,
 ) -> Result<(), RegisterError> {
     let hash = hint_hash(hint.keeper);
-    put_hint(objects, cell, hint).await?;
     join_leaf(objects, cell, &hint.zone, hash, depth, |members| {
         members.join(hint, now_ms)
     })

@@ -7,6 +7,7 @@ mod hint;
 mod hint_trie;
 mod objects;
 mod owner;
+mod presence;
 mod segment;
 pub mod wire;
 
@@ -15,9 +16,10 @@ pub use hint::{
     MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MEMBERS_OBJECT, hint_bucket_prefix, hint_hash,
     hint_members_key, hint_object_key, hint_prefix, hint_zone_prefix,
 };
-pub use hint_trie::{join_leaf, publish_hint, walk_leaf};
+pub use hint_trie::{index_hint, join_leaf, walk_leaf};
 pub use objects::{Bucket, Condition, Objects, RegisterError, Tag, TaggedObject, Versioning};
 pub use owner::{OwnerHold, OwnerMutation, OwnerRefusal, OwnerReply, OwnerRequest};
+pub use presence::KeeperPresence;
 pub use segment::{
     Event, Fencing, MAX_RECORDS, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,
 };

@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use logkeeper_contract::{CellId, KeeperId, Member, NodeId, Zone};
 use logkeeper_law as law;
 use logkeeper_proto::{
-    BucketMembers, HintBucket, KeeperHint, hint_hash, hint_object_key, walk_leaf,
+    BucketMembers, HintBucket, KeeperHint, KeeperPresence, hint_hash, hint_object_key, walk_leaf,
 };
 use parking_lot::Mutex;
 
@@ -161,7 +161,7 @@ pub async fn node_hints(
 /// most [`law::MEMBER_LOOKUP_READS`] GETs, no listing.
 async fn resolve_member(
     store: &dyn Objects,
-    cell: &str,
+    cell: &CellId,
     zone: &Zone,
     keeper: KeeperId,
     start: u32,
@@ -171,15 +171,15 @@ async fn resolve_member(
     let usable =
         |hint: &KeeperHint| hint.keeper == keeper && &hint.zone == zone && hint.live(now_ms);
     let direct = store
-        .get(&hint_object_key(cell, keeper))
+        .get(&hint_object_key(cell.as_str(), keeper))
         .await?
-        .and_then(|(bytes, _)| KeeperHint::decode(&bytes))
+        .and_then(|(bytes, _)| KeeperPresence::placement_hint(cell, &bytes))
         .filter(|hint| usable(hint));
     let (depth, walk_on) = law::member_lookup(start, direct.is_some());
     if !walk_on {
         return Ok((direct, depth));
     }
-    let (leaf, members) = walk(store, cell, zone, hash, depth).await?;
+    let (leaf, members) = walk(store, cell.as_str(), zone, hash, depth).await?;
     let found = members.hints.into_iter().find(usable);
     Ok((found, leaf.depth()))
 }
@@ -279,7 +279,7 @@ impl MemberLookup {
             let start = self.depths.lock().get(&zone).copied().unwrap_or(0);
             let (hint, depth) = resolve_member(
                 self.store.as_ref(),
-                self.cell.as_str(),
+                &self.cell,
                 &zone,
                 keeper,
                 start,
@@ -542,10 +542,30 @@ mod tests {
         assert_eq!(store.reset().0, 0, "cached until the hint's TTL");
         // Steady state: from the depth of its leaf, where its last renew
         // wrote its hint object, one GET.
-        store.inner.join("c", &hint(1_234, 3), 0).await.unwrap();
+        let cell = CellId::new("c").unwrap();
+        let identities = logkeeper_testkit::TestIdentities::new();
+        let keeper = KeeperId(1_234);
+        let signer = identities.issue_node(
+            keeper,
+            cell.clone(),
+            logkeeper_contract::PoolId::new(logkeeper_contract::PoolId::KEEPERS).unwrap(),
+        );
+        KeeperPresence::publish(
+            store.as_ref(),
+            &cell,
+            hint(1_234, 3),
+            1,
+            1,
+            0,
+            0,
+            &signer,
+            &identities,
+        )
+        .await
+        .unwrap();
         let (_, depth) = resolve_member(
             store.as_ref(),
-            "c",
+            &cell,
             &Zone::new("z1").unwrap(),
             KeeperId(1_234),
             0,
@@ -556,7 +576,7 @@ mod tests {
         store.reset();
         let (found, again) = resolve_member(
             store.as_ref(),
-            "c",
+            &cell,
             &Zone::new("z1").unwrap(),
             KeeperId(1_234),
             depth,

@@ -13,7 +13,7 @@ const _: () = assert!(TURN.as_millis() < logkeeper_contract::MAX_ADVANCE_HOLD_MS
 pub(super) const RETRY: Duration = Duration::from_millis(250);
 pub(super) const MAX_RETRY: Duration = Duration::from_secs(30);
 pub(super) const CATCHUP_INTERVAL: Duration = Duration::from_secs(2);
-pub(super) const HANDOFF_GRACE: Duration = Duration::from_secs(60);
+pub(crate) const HANDOFF_GRACE: Duration = Duration::from_secs(60);
 pub(super) const CONCURRENT: usize = 32;
 
 pub(super) type BoundaryWakeups = HashMap<(AdvanceStream, KeeperId), Vec<Arc<Notify>>>;

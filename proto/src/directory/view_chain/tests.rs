@@ -155,10 +155,46 @@ fn grant(
         renewed_ms,
         ttl_ms: 100,
         drift_ms: 7,
-        endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
     };
-    run(directory.renew(objects, signer, identities, lease.clone())).unwrap();
+    let presence = publish(objects, identities, signer, &lease, u128::from(epoch)).unwrap();
+    run(directory.admit(
+        objects,
+        signer,
+        identities,
+        lease.member,
+        &presence,
+        renewed_ms,
+    ))
+    .unwrap();
     lease
+}
+
+fn publish(
+    objects: &Registers,
+    identities: &TestIdentities,
+    signer: &dyn IdentitySigner,
+    lease: &KeeperLease,
+    session: u128,
+) -> Result<KeeperPresence, RegisterError> {
+    let hint = KeeperHint::of(
+        lease.member.keeper,
+        logkeeper_contract::Zone::new("a").unwrap(),
+        "127.0.0.1:5448",
+        HintState::Active,
+        lease.deadline_ms(),
+        1,
+    );
+    run(KeeperPresence::publish(
+        objects,
+        &scope().cell,
+        hint,
+        session,
+        lease.store_generation,
+        lease.renewed_ms,
+        lease.drift_ms,
+        signer,
+        identities,
+    ))
 }
 
 #[test]
@@ -485,15 +521,19 @@ fn a_short_flap_keeps_the_incarnation_and_a_fenced_incarnation_cannot_renew_or_r
         store_generation: renewed.store_generation + 1,
         ..renewed.clone()
     };
-    assert_eq!(
-        run(leases.renew(&objects, &a, &identities, wrong_store)),
+    assert!(matches!(
+        publish(&objects, &identities, &a, &wrong_store, 1),
         Err(RegisterError::Lost)
-    );
+    ));
     assert_eq!(
         run(leases.read(&objects, &identities, source.member)),
         Ok(Some((source.clone(), None)))
     );
-    run(leases.renew(&objects, &a, &identities, renewed.clone())).unwrap();
+    let presence = publish(&objects, &identities, &a, &renewed, 1).unwrap();
+    assert_eq!(
+        run(leases.current_lease(&objects, &identities, source.member, &presence)),
+        Ok(renewed.clone())
+    );
     assert!(renewed.assigns_at(1_406));
     assert!(!run(leases.fence_expired(&objects, &identities, source.member, 1_812)).unwrap());
     assert_eq!(chain.position().epoch, 1);
@@ -530,10 +570,10 @@ fn a_short_flap_keeps_the_incarnation_and_a_fenced_incarnation_cannot_renew_or_r
         renewed_ms: 1_814,
         ..renewed
     };
-    assert_eq!(
-        run(leases.renew(&objects, &a, &identities, late)),
+    assert!(matches!(
+        publish(&objects, &identities, &a, &late, 1),
         Err(RegisterError::Lost)
-    );
+    ));
     let reuse = ViewChanges {
         join: vec![source.member],
         ..ViewChanges::default()

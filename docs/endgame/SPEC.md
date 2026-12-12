@@ -832,15 +832,20 @@ hash over the scope, range and birth identity and the admitted keeper
 membership. Retained directory state authorizes closed-range service
 through its retention and grace rules.
 
-A keeper incarnation names its durable source generation and the view
-which admitted it. It may number new records only while its source lease
-is confirmed, within the drift and validity bound. Learning a removal
-fences that incarnation before publishing the new routing, while
-earlier numbered observations remain replayable.
-The signed assignment carries a digest of the keeper's advertised endpoint.
-Forwarding reads the cell advertisement and refuses an address that does
-not match the digest. A placement deadline governs new placement. Existing
-assignments and their replay obligations use the signed directory evidence.
+A keeper signs one cell advertisement for its placement address and liveness.
+An admission in a pool binds its source incarnation to that keeper session and
+durable store generation. Numbering requires the admission in the current
+view and a confirmed advertisement within its drift-adjusted deadline.
+Renewal and expiry fencing compare and swap the same advertisement. A
+completed drain closes only its pool admission. Before a new session can take
+over the stable address, the expired session's fence is retained for view
+replay. A follower revokes a departed incarnation before installing new
+routing. Its previously numbered observations remain replayable.
+
+A keeper opens a pool follower for retained local source work, a recovered
+assignment, or an authenticated routing request. Installed routes stay live
+while they owe source or owner service. After departure, the follower keeps
+the handoff window and releases the routes once no local work needs them.
 
 ### 11.3 Durable sources and owner cursors
 

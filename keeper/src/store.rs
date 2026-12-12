@@ -288,6 +288,15 @@ impl SegmentStore {
         self.commit.advance_outbox(stream, after, limit)
     }
 
+    pub fn advance_generation(&self) -> u128 {
+        self.commit.advance_generation()
+    }
+
+    /// Retained local observations can still need forwarding after restart.
+    pub fn has_source_work(&self, scope: &Scope) -> bool {
+        self.commit.has_source_work(scope)
+    }
+
     /// The keeper-wide wake for durable dispatch, owner catch-up, and range activity.
     pub fn advance_work(&self) -> &tokio::sync::Notify {
         &self.advance_work

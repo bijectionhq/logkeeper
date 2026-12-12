@@ -1,19 +1,18 @@
-//! Incarnation-bound leases for the signed Logkeeper pool directory.
+//! Immutable source admission and scoped drains for the signed pool directory.
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    Digest32, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SignKind,
+    IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SignKind,
     SourceIncarnation,
 };
 
 use crate::directory::view::directory_prefix;
 use crate::objects::{Condition, Objects, RegisterError, Tag};
 
-const MAGIC: &[u8] = b"LKLEASE2";
+const MAGIC: &[u8] = b"LKGRANT1";
 
-/// One pool assignment and its clock bound. The store generation binds
-/// renewals to retained WAL state. The signed endpoint digest authenticates
-/// the keeper address in the cell advertisement.
+/// A store's local numbering permission. Its time bound is inherited from
+/// the signed keeper presence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeeperLease {
     pub member: SourceIncarnation,
@@ -21,19 +20,11 @@ pub struct KeeperLease {
     pub renewed_ms: u64,
     pub ttl_ms: u64,
     pub drift_ms: u64,
-    pub endpoint_digest: Digest32,
 }
 
 impl KeeperLease {
     pub fn deadline_ms(&self) -> u64 {
         self.renewed_ms.saturating_add(self.ttl_ms)
-    }
-
-    /// First wall time at which absence may fence this incarnation.
-    pub fn removal_ms(&self) -> u64 {
-        self.deadline_ms()
-            .saturating_add(self.drift_ms)
-            .saturating_add(self.ttl_ms.saturating_mul(3))
     }
 
     pub fn assigns_at(&self, now_ms: u64) -> bool {
@@ -49,13 +40,15 @@ impl KeeperLease {
 
 struct StoredLease {
     lease: KeeperLease,
+    session: u128,
     signature: IdentitySignature,
     fenced: Option<u64>,
     drain: Option<IdentitySignature>,
 }
 
-/// CAS records indexed by keeper and incarnation. Fencing and renewal compete
-/// on the same tag. The original source signature survives a successful fence.
+/// Immutable pool admissions indexed by source incarnation. Planned drains
+/// close a single admission. Unexpected expiry fences the keeper presence
+/// shared by every admission in that keeper session.
 pub struct LeaseDirectory {
     scope: Scope,
     prefix: String,
@@ -67,75 +60,124 @@ impl LeaseDirectory {
         Self { scope, prefix }
     }
 
-    /// Publish an initial lease or renew the exact incarnation and data store.
-    /// A delayed renewal can neither replace a newer one nor reopen a fence.
-    pub async fn renew(
+    pub async fn admit(
         &self,
         objects: &dyn Objects,
         signer: &dyn IdentitySigner,
         verifier: &dyn IdentityVerifier,
-        lease: KeeperLease,
+        member: SourceIncarnation,
+        presence: &KeeperPresence,
+        now_ms: u64,
     ) -> Result<(), RegisterError> {
+        let lease = from_presence(member, presence);
         if self.scope.pool.is_reserved()
             || !lease.valid()
-            || KeeperId(signer.node().0) != lease.member.keeper
+            || member.keeper != presence.hint.keeper
+            || KeeperId(signer.node().0) != member.keeper
+            || !presence.assigns_at(now_ms)
         {
-            return Err(invalid("invalid lease renewal"));
+            return Err(invalid("invalid source admission"));
         }
-        let known = self.load(objects, verifier, lease.member).await?;
-        let condition = match known {
-            None => Condition::Absent,
-            Some((known, tag)) => {
-                let before = known.lease;
-                if known.fenced.is_some()
-                    || before.store_generation != lease.store_generation
-                    || before.ttl_ms != lease.ttl_ms
-                    || before.drift_ms != lease.drift_ms
-                    || before.renewed_ms > lease.renewed_ms
-                    || lease.renewed_ms >= before.removal_ms()
-                {
-                    return Err(RegisterError::Lost);
-                }
-                if before == lease {
-                    return Ok(());
-                }
-                if before.renewed_ms == lease.renewed_ms {
-                    return Err(RegisterError::Lost);
-                }
-                Condition::Matches(tag)
-            }
-        };
+        let session = presence.session;
         let signature = signer
-            .sign(SignKind::View, &payload(&self.scope, &lease))
+            .sign(SignKind::View, &payload(&self.scope, &lease, session))
             .map_err(|error| invalid(&error.to_string()))?;
         let record = StoredLease {
             lease,
+            session,
             signature,
             fenced: None,
             drain: None,
         };
         if !record.verifies(&self.scope, verifier) {
-            return Err(invalid("untrusted lease signer"));
+            return Err(invalid("untrusted source admission"));
         }
-        self.save(objects, record, condition).await
+        self.save(objects, record, Condition::Absent).await
     }
 
-    /// Returns the last authenticated renewal, with its irreversible fence
-    /// time when set. Missing or invalid objects never constitute absence proof.
+    /// The original admission window is retained for historical view replay.
     pub async fn read(
         &self,
         objects: &dyn Objects,
         verifier: &dyn IdentityVerifier,
         member: SourceIncarnation,
     ) -> Result<Option<(KeeperLease, Option<u64>)>, RegisterError> {
-        Ok(self
-            .load(objects, verifier, member)
-            .await?
-            .map(|(record, _)| (record.lease, record.fenced)))
+        let Some((record, _)) = self.load(objects, verifier, member).await? else {
+            return Ok(None);
+        };
+        let presence = self.presence(objects, verifier, &record).await?;
+        let fence = record.fenced.into_iter().chain(presence.fenced_at).min();
+        Ok(Some((record.lease, fence)))
     }
 
-    /// Fence the lease only after deadline, drift and three TTLs have elapsed.
-    /// Renewal winning the CAS defeats this attempt.
+    /// A source must still be admitted by the same keeper store and session.
+    pub async fn current_lease(
+        &self,
+        objects: &dyn Objects,
+        verifier: &dyn IdentityVerifier,
+        member: SourceIncarnation,
+        presence: &KeeperPresence,
+    ) -> Result<KeeperLease, RegisterError> {
+        let Some((record, _)) = self.load(objects, verifier, member).await? else {
+            return Err(RegisterError::Lost);
+        };
+        if record.fenced.is_some()
+            || presence.fenced_at.is_some()
+            || member.keeper != presence.hint.keeper
+            || record.session != presence.session
+            || record.lease.store_generation != presence.store_generation
+        {
+            return Err(RegisterError::Lost);
+        }
+        Ok(from_presence(member, presence))
+    }
+
+    /// Resolve an assignment with the same signed address placement publishes.
+    pub async fn endpoint(
+        &self,
+        objects: &dyn Objects,
+        verifier: &dyn IdentityVerifier,
+        member: SourceIncarnation,
+    ) -> Result<Option<String>, RegisterError> {
+        let Some((record, _)) = self.load(objects, verifier, member).await? else {
+            return Ok(None);
+        };
+        if record.fenced.is_some() {
+            return Ok(None);
+        }
+        let presence = self.presence(objects, verifier, &record).await?;
+        Ok(presence
+            .fenced_at
+            .is_none()
+            .then_some(presence.hint.address))
+    }
+
+    async fn presence(
+        &self,
+        objects: &dyn Objects,
+        verifier: &dyn IdentityVerifier,
+        record: &StoredLease,
+    ) -> Result<KeeperPresence, RegisterError> {
+        let presence = KeeperPresence::session(
+            objects,
+            &self.scope.cell,
+            record.lease.member.keeper,
+            record.session,
+            verifier,
+        )
+        .await?;
+        if presence.store_generation != record.lease.store_generation
+            || presence.renewed_ms < record.lease.renewed_ms
+            || presence.ttl_ms() != record.lease.ttl_ms
+            || presence.drift_ms != record.lease.drift_ms
+        {
+            return Err(invalid(
+                "source admission names a different keeper presence",
+            ));
+        }
+        Ok(presence)
+    }
+
     pub async fn fence_expired(
         &self,
         objects: &dyn Objects,
@@ -143,21 +185,21 @@ impl LeaseDirectory {
         member: SourceIncarnation,
         now_ms: u64,
     ) -> Result<bool, RegisterError> {
-        let Some((mut record, tag)) = self.load(objects, verifier, member).await? else {
+        let Some((record, _)) = self.load(objects, verifier, member).await? else {
             return Ok(false);
         };
         if record.fenced.is_some() {
             return Ok(true);
         }
-        if now_ms < record.lease.removal_ms() {
-            return Ok(false);
-        }
-        record.fenced = Some(now_ms);
-        match self.save(objects, record, Condition::Matches(tag)).await {
-            Ok(()) => Ok(true),
-            Err(RegisterError::Lost) => Ok(false),
-            Err(error) => Err(error),
-        }
+        KeeperPresence::fence_expired(
+            objects,
+            &self.scope.cell,
+            member.keeper,
+            record.session,
+            now_ms,
+            verifier,
+        )
+        .await
     }
 
     /// Seal a completed drain without waiting for the absence window. The
@@ -185,7 +227,7 @@ impl LeaseDirectory {
         let proof = signer
             .sign(
                 SignKind::View,
-                &drain_payload(&self.scope, &record.lease, now_ms),
+                &drain_payload(&self.scope, &record.lease, record.session, now_ms),
             )
             .map_err(|error| invalid(&error.to_string()))?;
         record.fenced = Some(now_ms);
@@ -220,13 +262,11 @@ impl LeaseDirectory {
         condition: Condition,
     ) -> Result<(), RegisterError> {
         let key = self.key(record.lease.member);
-        let mut bytes = payload(&self.scope, &record.lease);
+        let mut bytes = payload(&self.scope, &record.lease, record.session);
         record.signature.put(&mut bytes);
-        if let Some(at) = record.fenced {
+        if let (Some(at), Some(drain)) = (record.fenced, record.drain) {
             bytes.extend_from_slice(&at.to_be_bytes());
-            if let Some(drain) = record.drain {
-                drain.put(&mut bytes);
-            }
+            drain.put(&mut bytes);
         }
         let bytes = Bytes::from(bytes);
         match objects.put_if(&key, bytes.clone(), condition).await {
@@ -251,17 +291,18 @@ impl StoredLease {
     fn verifies(&self, scope: &Scope, verifier: &dyn IdentityVerifier) -> bool {
         let reserved = PoolId::new(PoolId::KEEPERS).expect("valid reserved keeper pool");
         self.lease.valid()
+            && self.session != 0
             && verifier.verify_node(
                 logkeeper_contract::NodeId(self.lease.member.keeper.0),
                 &scope.cell,
                 &reserved,
                 self.lease.renewed_ms,
                 SignKind::View,
-                &payload(scope, &self.lease),
+                &payload(scope, &self.lease, self.session),
                 &self.signature,
             )
             && self.fenced.is_none_or(|at| match &self.drain {
-                None => at >= self.lease.removal_ms(),
+                None => false,
                 Some(drain) => {
                     at >= self.lease.renewed_ms
                         && verifier.verify_node(
@@ -270,7 +311,7 @@ impl StoredLease {
                             &reserved,
                             at,
                             SignKind::View,
-                            &drain_payload(scope, &self.lease, at),
+                            &drain_payload(scope, &self.lease, self.session, at),
                             drain,
                         )
                 }
@@ -289,25 +330,25 @@ fn prefix(scope: &Scope, member: SourceIncarnation) -> Vec<u8> {
     bytes
 }
 
-fn payload(scope: &Scope, lease: &KeeperLease) -> Vec<u8> {
+fn payload(scope: &Scope, lease: &KeeperLease, session: u128) -> Vec<u8> {
     let mut bytes = prefix(scope, lease.member);
     bytes.extend_from_slice(&lease.store_generation.to_be_bytes());
     for n in [lease.renewed_ms, lease.ttl_ms, lease.drift_ms] {
         bytes.extend_from_slice(&n.to_be_bytes());
     }
-    bytes.extend_from_slice(&lease.endpoint_digest);
+    bytes.extend_from_slice(&session.to_be_bytes());
     bytes
 }
 
-fn drain_payload(scope: &Scope, lease: &KeeperLease, at: u64) -> Vec<u8> {
-    let mut bytes = payload(scope, lease);
+fn drain_payload(scope: &Scope, lease: &KeeperLease, session: u128, at: u64) -> Vec<u8> {
+    let mut bytes = payload(scope, lease, session);
     bytes.extend_from_slice(&at.to_be_bytes());
     bytes
 }
 
 fn decode(scope: &Scope, member: SourceIncarnation, bytes: &[u8]) -> Option<StoredLease> {
     let bytes = bytes.strip_prefix(prefix(scope, member).as_slice())?;
-    let (fixed, body) = bytes.split_at_checked(72)?;
+    let (fixed, body) = bytes.split_at_checked(56)?;
     let (signature, tail) = IdentitySignature::take(body)?;
     let lease = KeeperLease {
         member,
@@ -315,29 +356,34 @@ fn decode(scope: &Scope, member: SourceIncarnation, bytes: &[u8]) -> Option<Stor
         renewed_ms: u64::from_be_bytes(fixed[16..24].try_into().ok()?),
         ttl_ms: u64::from_be_bytes(fixed[24..32].try_into().ok()?),
         drift_ms: u64::from_be_bytes(fixed[32..40].try_into().ok()?),
-        endpoint_digest: fixed[40..72].try_into().ok()?,
     };
     let (fenced, drain) = if tail.is_empty() {
         (None, None)
     } else {
         let (at, proof) = tail.split_at_checked(8)?;
-        let drain = if proof.is_empty() {
-            None
-        } else {
-            let (drain, extra) = IdentitySignature::take(proof)?;
-            if !extra.is_empty() {
-                return None;
-            }
-            Some(drain)
-        };
-        (Some(u64::from_be_bytes(at.try_into().ok()?)), drain)
+        let (drain, extra) = IdentitySignature::take(proof)?;
+        if !extra.is_empty() {
+            return None;
+        }
+        (Some(u64::from_be_bytes(at.try_into().ok()?)), Some(drain))
     };
     Some(StoredLease {
         lease,
+        session: u128::from_be_bytes(fixed[40..56].try_into().ok()?),
         signature,
         fenced,
         drain,
     })
+}
+
+fn from_presence(member: SourceIncarnation, presence: &KeeperPresence) -> KeeperLease {
+    KeeperLease {
+        member,
+        store_generation: presence.store_generation,
+        renewed_ms: presence.renewed_ms,
+        ttl_ms: presence.ttl_ms(),
+        drift_ms: presence.drift_ms,
+    }
 }
 
 fn invalid(message: &str) -> RegisterError {

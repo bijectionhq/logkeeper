@@ -4,43 +4,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, root_digest};
-use logkeeper_proto::{
-    Condition, KeeperHint, Objects, RegisterError, Tag, TaggedObject, publish_hint,
-};
-
-/// The loopback keeper writes the same object paths the node's file
-/// registers read. Run the file-backed round on a blocking worker.
-pub(crate) async fn publish_local(
-    root: &Path,
-    cell: &str,
-    hint: &KeeperHint,
-    now_ms: u64,
-) -> io::Result<()> {
-    if ![cell, hint.zone.as_str()].into_iter().all(|component| {
-        !component.is_empty()
-            && component != "."
-            && component != ".."
-            && component
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    }) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "a file hint uses one cell and zone component",
-        ));
-    }
-    let store = FileObjects(root.to_owned());
-    let cell = cell.to_owned();
-    let hint = hint.clone();
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        runtime
-            .block_on(publish_hint(&store, &cell, &hint, now_ms, &mut 0))
-            .map_err(|error| io::Error::other(format!("{error:?}")))
-    })
-    .await
-    .map_err(io::Error::other)?
-}
+use logkeeper_proto::{Condition, Objects, RegisterError, Tag, TaggedObject};
 
 pub(crate) struct FileObjects(pub(crate) PathBuf);
 

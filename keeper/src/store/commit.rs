@@ -157,6 +157,14 @@ impl Committer {
         selected.load()
     }
 
+    pub(super) fn advance_generation(&self) -> u128 {
+        self.shared.published.read().advances.generation()
+    }
+
+    pub(super) fn has_source_work(&self, scope: &Scope) -> bool {
+        self.shared.published.read().advances.has_source_work(scope)
+    }
+
     pub(super) fn take_advance_dispatch(&self, limit: usize) -> Vec<ShardKey> {
         self.shared.published.write().advances.take_dispatch(limit)
     }

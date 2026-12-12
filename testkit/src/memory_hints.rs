@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use logkeeper::MemoryRegisters;
 use logkeeper_contract::BoxFuture;
-use logkeeper_proto::{Condition, KeeperHint, Objects, RegisterError, Tag, publish_hint};
+use logkeeper_proto::{Condition, KeeperHint, Objects, RegisterError, Tag, index_hint};
 
 /// In-memory hints with the same conditional writes as the keeper publisher.
 #[derive(Default)]
@@ -18,7 +18,7 @@ impl MemoryHints {
         hint: &KeeperHint,
         now_ms: u64,
     ) -> Result<(), RegisterError> {
-        publish_hint(self, cell, hint, now_ms, &mut 0).await
+        index_hint(self, cell, hint, now_ms, &mut 0).await
     }
 
     pub fn keys(&self) -> Vec<String> {

@@ -22,7 +22,18 @@ use tokio_rustls::rustls::RootCertStore;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
 use tokio_util::sync::CancellationToken;
 
-use crate::Config;
+use crate::{Config, membership::PoolDemand};
+
+fn pool_demand(scope: &logkeeper_contract::Scope) -> Arc<PoolDemand> {
+    PoolDemand::new(
+        &crate::config::AdvanceDirectoryConfig {
+            pools: vec![scope.pool.clone()],
+            drift_ms: 0,
+        },
+        &scope.cell,
+    )
+    .unwrap()
+}
 
 struct LoseForwardReply {
     transport: Arc<dyn Transport>,
@@ -332,7 +343,10 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
                 }
             }
         }
-        let service = Arc::new(KeeperService(segments));
+        let service = Arc::new(KeeperService {
+            store: segments,
+            demand: None,
+        });
         let served_cell = identity.caller().scope.cell.clone();
         listeners.push(tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -435,7 +449,6 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
                 renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(),
                 ttl_ms: 60_000,
                 drift_ms: 10,
-                endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
             },
         )
         .unwrap();
@@ -583,16 +596,25 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     );
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
-    let routes =
-        crate::forwarding::start(store.clone(), Default::default(), stop.clone(), &mut tasks);
-    assert!(routes.publish(crate::forwarding::RoutingUpdate {
-        scope: stream.scope.clone(),
-        epoch: 1,
-        transport_revision: 0,
-        transport: gate,
-        view,
-        predecessor: None,
-    }).await);
+    let routes = crate::forwarding::start(
+        store.clone(),
+        Default::default(),
+        pool_demand(&stream.scope),
+        stop.clone(),
+        &mut tasks,
+    );
+    assert!(
+        routes
+            .publish(crate::forwarding::RoutingUpdate {
+                scope: stream.scope.clone(),
+                epoch: 1,
+                transport_revision: 0,
+                transport: gate,
+                view,
+                predecessor: None,
+            })
+            .await
+    );
     let before = store.sample_source_cut(&stream.scope).unwrap();
     assert!(matches!(
         active.forward(SLOW, &before).await,
@@ -1223,13 +1245,17 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
                     renewed_ms: u64::try_from(time / 1_000).unwrap(),
                     ttl_ms: 60_000,
                     drift_ms: 1,
-                    endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
                 },
             )
             .unwrap();
         endpoints.write().unwrap().insert(keeper, store.clone());
-        let routes =
-            crate::forwarding::start(store.clone(), Default::default(), stop.clone(), &mut tasks);
+        let routes = crate::forwarding::start(
+            store.clone(),
+            Default::default(),
+            pool_demand(&scope),
+            stop.clone(),
+            &mut tasks,
+        );
         sources.push((
             store,
             routes,
@@ -1314,7 +1340,6 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
             renewed_ms: u64::try_from(time / 1_000).unwrap(),
             ttl_ms: 60_000,
             drift_ms: 1,
-            endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
         },
     )
     .unwrap();
@@ -1334,15 +1359,25 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
         panic!("cold journal origin");
     };
     endpoints.write().unwrap().insert(owner, cold.clone());
-    let routes = crate::forwarding::start(cold.clone(), Default::default(), stop.clone(), &mut tasks);
-    assert!(routes.publish(crate::forwarding::RoutingUpdate {
-        scope: scope.clone(),
-        epoch: 2,
-        transport_revision: 0,
-        transport: transport(keeper_caller),
-        view: after,
-        predecessor: None,
-    }).await);
+    let routes = crate::forwarding::start(
+        cold.clone(),
+        Default::default(),
+        pool_demand(&scope),
+        stop.clone(),
+        &mut tasks,
+    );
+    assert!(
+        routes
+            .publish(crate::forwarding::RoutingUpdate {
+                scope: scope.clone(),
+                epoch: 2,
+                transport_revision: 0,
+                transport: transport(keeper_caller),
+                view: after,
+                predecessor: None,
+            })
+            .await
+    );
     assert_eq!(
         cold.step(
             &caller(90, scope.pool.clone()),
@@ -1472,14 +1507,18 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
                     renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(),
                     ttl_ms: 60_000,
                     drift_ms: 5,
-                    endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
                 },
             )
             .unwrap();
         endpoints.write().unwrap().insert(keeper, store.clone());
         let stop = CancellationToken::new();
-        let routes =
-            crate::forwarding::start(store.clone(), Default::default(), stop.clone(), &mut tasks);
+        let routes = crate::forwarding::start(
+            store.clone(),
+            Default::default(),
+            pool_demand(&scope),
+            stop.clone(),
+            &mut tasks,
+        );
         workers.insert(
             keeper,
             (
@@ -1852,7 +1891,6 @@ async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
                 renewed_ms: now,
                 ttl_ms: 60_000,
                 drift_ms: 1,
-                endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
             },
         )
         .unwrap();
@@ -1887,15 +1925,25 @@ async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
     });
     let stop = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
-    let routes = crate::forwarding::start(local, Default::default(), stop.clone(), &mut tasks);
-    assert!(routes.publish(crate::forwarding::RoutingUpdate {
-        scope: scope.clone(),
-        epoch: 1,
-        transport_revision: 0,
-        transport,
-        view,
-        predecessor: None,
-    }).await);
+    let routes = crate::forwarding::start(
+        local,
+        Default::default(),
+        pool_demand(&scope),
+        stop.clone(),
+        &mut tasks,
+    );
+    assert!(
+        routes
+            .publish(crate::forwarding::RoutingUpdate {
+                scope: scope.clone(),
+                epoch: 1,
+                transport_revision: 0,
+                transport,
+                view,
+                predecessor: None,
+            })
+            .await
+    );
     let mut drained = routes.drain(scope.clone(), 1, cut).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(100), &mut drained)

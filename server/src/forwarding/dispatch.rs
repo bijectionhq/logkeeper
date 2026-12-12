@@ -12,6 +12,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use super::views::ActiveView;
 use crate::{
+    membership::PoolDemand,
     metrics::{ForwardingLane, ForwardingMetrics},
     range_policy::{self, RangeProposal, RateWork},
 };
@@ -35,16 +36,19 @@ pub(super) fn run_turn(
     store: &SegmentStore,
     views: &mut HashMap<Scope, ActiveView>,
     metrics: &ForwardingMetrics,
+    demand: &PoolDemand,
     rate_work: &mut RateWork,
     proposals: &Arc<Mutex<HashMap<Scope, RangeProposal>>>,
     retry: &mpsc::Sender<(u64, AdvanceStream)>,
     capacity: &Arc<Semaphore>,
 ) {
     for (scope, key) in take_batch(store, SegmentStore::take_advance_dispatch) {
-        if let Some(view) = views.get(&scope)
-            && let Some((_, route)) = view.streams.range(..=key).next_back()
-        {
-            route.source();
+        if let Some(view) = views.get(&scope) {
+            if let Some((_, route)) = view.streams.range(..=key).next_back() {
+                route.source();
+            }
+        } else {
+            demand.request(&scope);
         }
     }
     dispatch_ranges(store, views, rate_work, proposals, retry, capacity);

@@ -8,28 +8,30 @@
 //! parent to `Split`. Summaries are always written, including empty leaves.
 //! Best effort: a lost race or a failed write leaves a summary
 //! stale, and the next writer of the leaf repairs it. The pool directory
-//! authenticates the forwarding endpoint against its signed lease.
+//! authenticates forwarding endpoints against the signed advertisement.
 //!
 //! The shared trie operations live in `logkeeper-proto`.
 
-use logkeeper_contract::KeeperId;
 use logkeeper_contract::Zone;
+use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId};
 use logkeeper_keeper::SegmentStore;
 use logkeeper_proto::{
-    HintBucket, HintState, KeeperHint, Objects, RegisterError, hint_hash, publish_hint,
+    HintBucket, HintState, KeeperHint, KeeperPresence, Objects, RegisterError, hint_hash,
+    index_hint,
 };
 
 mod local;
-pub(crate) use local::{FileObjects, publish_local};
+pub(crate) use local::FileObjects;
 
 /// A keeper's advertising round.
 #[derive(Debug)]
 pub struct Advertiser {
-    pub cell: String,
+    pub cell: CellId,
     pub keeper: KeeperId,
     pub zone: Zone,
     pub address: String,
     pub ttl_ms: u64,
+    pub drift_ms: u64,
     pub capacity: usize,
     /// The depth of this keeper's leaf as its last round found it,
     /// where its next walk starts. Start at 0, the root.
@@ -46,9 +48,29 @@ impl Advertiser {
         hints: &dyn Objects,
         store: &SegmentStore,
         now_ms: u64,
+        signer: &dyn IdentitySigner,
+        verifier: &dyn IdentityVerifier,
     ) -> Result<(), RegisterError> {
-        let hint = self.hint(store, now_ms);
-        publish_hint(hints, &self.cell, &hint, now_ms, &mut self.depth).await
+        let presence = KeeperPresence::publish(
+            hints,
+            &self.cell,
+            self.hint(store, now_ms),
+            uuid::Uuid::new_v4().as_u128(),
+            store.advance_generation(),
+            now_ms,
+            self.drift_ms,
+            signer,
+            verifier,
+        )
+        .await?;
+        index_hint(
+            hints,
+            self.cell.as_str(),
+            &presence.hint,
+            now_ms,
+            &mut self.depth,
+        )
+        .await
     }
 
     pub fn hint(&self, store: &SegmentStore, now_ms: u64) -> KeeperHint {
@@ -77,20 +99,39 @@ mod tests {
         BucketMembers, BucketSummary, Condition, MAX_BUCKET_MEMBERS, hint_object_key, hint_members_key,
         hint_prefix,
     };
-    use logkeeper_testkit::MemoryHints;
+    use logkeeper_testkit::{MemoryHints, TestIdentities};
 
     use super::*;
 
     fn advertiser(keeper: u128) -> Advertiser {
         Advertiser {
-            cell: "c1".into(),
+            cell: CellId::new("c1").unwrap(),
             keeper: KeeperId(keeper),
             zone: Zone::new("a").unwrap(),
             address: "127.0.0.1:7000".into(),
             ttl_ms: 10_000,
+            drift_ms: 0,
             capacity: 100,
             depth: 0,
         }
+    }
+
+    async fn round(
+        advertiser: &mut Advertiser,
+        objects: &dyn Objects,
+        store: &SegmentStore,
+        now_ms: u64,
+    ) {
+        let identities = TestIdentities::new();
+        let signer = identities.issue_node(
+            advertiser.keeper,
+            advertiser.cell.clone(),
+            PoolId::new(PoolId::KEEPERS).unwrap(),
+        );
+        advertiser
+            .round(objects, store, now_ms, &signer, &identities)
+            .await
+            .unwrap();
     }
 
     async fn summary(hints: &MemoryHints, bucket: HintBucket) -> Option<BucketSummary> {
@@ -136,7 +177,7 @@ mod tests {
         .unwrap();
         let hints = MemoryHints::new();
         let mut adv = advertiser(7);
-        adv.round(&hints, &store, 1_000).await.unwrap();
+        round(&mut adv, &hints, &store, 1_000).await;
         // A first keeper creates the root leaf and writes its hint beside it.
         let Some(BucketSummary::Leaf(members)) = summary(&hints, HintBucket::ROOT).await else {
             panic!("a root leaf");
@@ -149,7 +190,10 @@ mod tests {
         assert_eq!((hint.load, hint.capacity), (0, 100));
         let key = hint_object_key("c1", hint.keeper);
         let (own, _) = Objects::get(&hints, &key).await.unwrap().unwrap();
-        assert_eq!(KeeperHint::decode(&own).as_ref(), Some(hint));
+        assert_eq!(
+            KeeperPresence::placement_hint(&adv.cell, &own).as_ref(),
+            Some(hint)
+        );
         assert!(
             hints
                 .keys()
@@ -165,14 +209,14 @@ mod tests {
         let hints = MemoryHints::new();
         let (one, two) = (store(dir.path(), 7), store(dir.path(), 8));
         let root = HintBucket::ROOT;
-        advertiser(7).round(&hints, &one, 1_000).await.unwrap();
-        advertiser(8).round(&hints, &two, 2_000).await.unwrap();
+        round(&mut advertiser(7), &hints, &one, 1_000).await;
+        round(&mut advertiser(8), &hints, &two, 2_000).await;
         assert_eq!(leaf(&hints, root).await, vec![(7, 11_000), (8, 12_000)]);
         // Renew replaces the entry.
-        advertiser(7).round(&hints, &one, 3_000).await.unwrap();
+        round(&mut advertiser(7), &hints, &one, 3_000).await;
         assert_eq!(leaf(&hints, root).await, vec![(7, 13_000), (8, 12_000)]);
         // The next writer past keeper 8's TTL drops it.
-        advertiser(7).round(&hints, &one, 12_500).await.unwrap();
+        round(&mut advertiser(7), &hints, &one, 12_500).await;
         assert_eq!(leaf(&hints, root).await, vec![(7, 22_500)]);
     }
 
@@ -226,9 +270,7 @@ mod tests {
             rival: hint(1),
             raced: AtomicBool::new(false),
         };
-        publish_hint(&store, "c1", &hint(2), 0, &mut 0)
-            .await
-            .unwrap();
+        index_hint(&store, "c1", &hint(2), 0, &mut 0).await.unwrap();
         let Some(BucketSummary::Leaf(members)) = summary(&store.hints, HintBucket::ROOT).await
         else {
             panic!("a root leaf");
@@ -303,7 +345,7 @@ mod tests {
         let mut advertisers: Vec<Advertiser> = keepers.iter().map(|k| advertiser(*k)).collect();
         let stores: Vec<SegmentStore> = keepers.iter().map(|k| store(dir.path(), *k)).collect();
         for (adv, store) in advertisers.iter_mut().zip(&stores) {
-            adv.round(&hints, store, 1_000).await.unwrap();
+            round(adv, &hints, store, 1_000).await;
         }
         assert_eq!(
             summary(&hints, HintBucket::ROOT).await,
@@ -323,11 +365,14 @@ mod tests {
         let first = &mut advertisers[0];
         let key = hint_object_key("c1", first.keeper);
         assert_eq!(first.depth, 0);
-        first.round(&hints, &stores[0], 2_000).await.unwrap();
+        round(first, &hints, &stores[0], 2_000).await;
         assert_eq!(first.depth, 1);
         let hint = first.hint(&stores[0], 2_000);
         let (stored, _) = Objects::get(&hints, &key).await.unwrap().unwrap();
-        assert_eq!(KeeperHint::decode(&stored), Some(hint));
+        assert_eq!(
+            KeeperPresence::placement_hint(&first.cell, &stored),
+            Some(hint)
+        );
     }
 
     /// A draining keeper's round advertises `Draining`, which no node
@@ -338,7 +383,7 @@ mod tests {
         let hints = MemoryHints::new();
         let keeper = store(dir.path(), 7);
         keeper.set_draining(true);
-        advertiser(7).round(&hints, &keeper, 1_000).await.unwrap();
+        round(&mut advertiser(7), &hints, &keeper, 1_000).await;
         let Some(BucketSummary::Leaf(members)) = summary(&hints, HintBucket::ROOT).await else {
             panic!("a root leaf");
         };
@@ -349,47 +394,28 @@ mod tests {
     #[tokio::test]
     async fn a_local_keeper_replaces_only_its_exact_hint() {
         let directory = tempfile::tempdir().unwrap();
-        let mut hint = KeeperHint::of(
-            KeeperId(7),
-            Zone::new("zone-a").unwrap(),
-            "127.0.0.1:5448",
-            HintState::Active,
-            100,
-            4,
-        );
-        publish_local(directory.path(), "cell-a", &hint, 0)
-            .await
-            .unwrap();
-        let path = directory
-            .path()
-            .join(hint_object_key("cell-a", hint.keeper));
-        assert_eq!(
-            KeeperHint::decode(&std::fs::read(&path).unwrap()),
-            Some(hint.clone())
-        );
-        hint.expires_at_ms = 200;
-        publish_local(directory.path(), "cell-a", &hint, 50)
-            .await
-            .unwrap();
-        assert_eq!(
-            KeeperHint::decode(&std::fs::read(path).unwrap()),
-            Some(hint.clone())
-        );
-        let summary = directory.path().join(hint_members_key(
-            "cell-a",
-            &Zone::new("zone-a").unwrap(),
-            HintBucket::ROOT,
-        ));
-        assert_eq!(
-            BucketSummary::decode(&std::fs::read(summary).unwrap()),
-            Some(BucketSummary::Leaf(BucketMembers {
-                hints: vec![hint.clone()]
-            }))
-        );
-        assert!(
-            publish_local(directory.path(), "../another", &hint, 50)
-                .await
-                .is_err()
-        );
+        let mut advertiser = advertiser(7);
+        let objects = FileObjects(directory.path().join("directory"));
+        let keeper = store(directory.path(), 7);
+        let path = objects
+            .0
+            .join(hint_object_key(advertiser.cell.as_str(), advertiser.keeper));
+        for now in [0, 50] {
+            let hint = advertiser.hint(&keeper, now);
+            round(&mut advertiser, &objects, &keeper, now).await;
+            assert_eq!(
+                KeeperPresence::placement_hint(&advertiser.cell, &std::fs::read(&path).unwrap()),
+                Some(hint.clone())
+            );
+            let summary = objects.0.join(hint_members_key(
+                advertiser.cell.as_str(),
+                &advertiser.zone,
+                HintBucket::ROOT,
+            ));
+            assert_eq!(
+                BucketSummary::decode(&std::fs::read(summary).unwrap()),
+                Some(BucketSummary::Leaf(BucketMembers { hints: vec![hint] }))
+            );
+        }
     }
 }
