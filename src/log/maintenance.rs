@@ -181,8 +181,8 @@ impl Log {
     }
 
     /// After a winning CAS from head version `expected` installed `installed`
-    /// for `db` (so the head is now at `expected + 1`), deletes the orphaned
-    /// `K_S` of `db` (KS-ORPHAN-v1, SCALE-v1 S4).
+    /// for `db` (so the head is now at `expected + 1`), sweeps orphaned
+    /// segment keys under the guarded deletion rule in SPEC §1.
     ///
     /// Candidates come from listing `db`'s own key prefix
     /// (`keys/<domain>/db/<db>/seg/`), so keys left by a crashed or restarted
@@ -324,7 +324,7 @@ impl Log {
         }
         let mut cursor = current;
         loop {
-            // KS-ORPHAN-v1: no head, root or checkpoint the chain reaches may
+            // No head, root or checkpoint reached by the chain may
             // name a deleted key; a moved or parked predecessor is named by the
             // checkpoint its successor woke from.
             let mut named = HashSet::new();
@@ -364,7 +364,7 @@ impl Log {
 
 /// Adds to `named` every segment a checkpoint carried by `predecessor` names:
 /// a park's or wake's checkpoint, a handover checkpoint, and the checkpoints
-/// of a root's basis (KS-ORPHAN-v1: no root or checkpoint may name a deleted
+/// of a root's basis (no root or checkpoint may name a deleted
 /// orphan).
 fn name_checkpoints(predecessor: &Predecessor, named: &mut HashSet<SegmentId>) {
     match predecessor {

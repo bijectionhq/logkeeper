@@ -422,26 +422,13 @@ snapshot by digest. Readers reject unsupported record tags. The first delta open
 covering all feed keys. A winning create can be published by a different keeper after a lost CAS
 reply or a proposer crash. An established follower applies intervening epochs in order.
 
-**Membership, fencing and flap damping.** A member is (keeper id, incarnation). A keeper joins by
-proposing its own add. Its last successful hint renewal t gives a lease deadline t + TTL; a source
-assigns `src_seq` under incarnation I only while now + drift < deadline (already-assigned entries may
-still be forwarded later). Removal is proposed only after hint absence exceeds deadline + drift + G_rm,
-with G_rm = 3 x TTL (30 s at today's 10 s TTL); a completed drain removes immediately; proposers coalesce
-every expired member into one delta. A source also stops assigning under I as soon as its follower sees I removed in any applied V, whatever its lease says. A removed keeper never resumes I: it rejoins with a fresh
-incarnation and fresh `src_seq`. A flap shorter than G_rm changes nothing; a longer one costs exactly two
-deltas. Hints remain load and liveness input only.
-The lease record (`LKLEASE1`) binds a renewal to its source's certificate and local WAL generation.
-A conditional fence competes with renewal on the same object. A directory join carries its epoch in
-its new incarnation, and removal requires that incarnation's fence. Joining keepers configure the
-Logkeeper directory store, assigned pools, and the common drift margin in `advance_directory`.
-The keeper uses a monotonic deadline alongside the wall-clock check for source numbering. A new
-incarnation uses a separate source WAL, and a completed drain can sign an immediate fence after its
-outbox is delivered. Keepers probe their membership successor in steady state and check the rest
-of the view only after confirming an expired lease, to coalesce removals.
-The local `LKSLEAS1` record names the last activated incarnation for a scope and its WAL
-generation. The keeper syncs this record before granting numbering authority. A reopened keeper
-keeps it inactive while following the directory. Applying a view that excludes it revokes it
-before publication. If the view still contains it, numbering requires a fresh successful renewal.
+**Membership, fencing and flap damping.** The current law is in
+[SPEC §11.2](SPEC.md#112-directory-and-ownership). The keeper advertisement
+provides both placement and numbering liveness. An admission binds one pool's
+source incarnation to that keeper session and WAL generation. Expiry fences
+the advertisement at its CAS, while a completed drain closes an individual
+admission. The local numbering record recovers an identity and requires a
+current verified view and the confirmed live advertisement before numbering.
 
 **Owner readiness.** An owner serves a non-`Busy` page for S at V only when it holds a forwarded
 watermark from every incarnation in members(V); `complete_through` is the minimum over members(V). Stale
