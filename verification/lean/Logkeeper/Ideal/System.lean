@@ -331,9 +331,9 @@ def BatchSeal.context : String := "logkeeper/batch/v3".push (Char.ofNat 0)
 
 /-- The abstract signature token records the signing key and the ordered, domain-separated
 payload. Records and signatures are symbolic in this model. -/
-def BatchSeal.signedPayload (seal : BatchSeal D) (key : W) (segment : Nat) :
+def BatchSeal.signedPayload (batch : BatchSeal D) (key : W) (segment : Nat) :
     W × (String × (Nat × BatchSeal D)) :=
-  (key, BatchSeal.context, segment, seal)
+  (key, BatchSeal.context, segment, batch)
 
 /-- A Batch token under the same key binds the segment and every field of the seal. -/
 theorem batch_signature_binds_fields {key : W} {S T : Nat} {a b : BatchSeal D}
@@ -342,14 +342,14 @@ theorem batch_signature_binds_fields {key : W} {S T : Nat} {a b : BatchSeal D}
     congrArg (fun token : W × (String × (Nat × BatchSeal D)) => token.2.2) h
   exact ⟨congrArg Prod.fst hp, congrArg Prod.snd hp⟩
 
-def BatchSeal.SpanValid (seal : BatchSeal D) (base : Nat) : Prop :=
-  base ≤ seal.previousLast + 1 ∧ (seal.previousLast < seal.last ∨
-    (seal.previousLast = seal.last ∧ seal.last + 1 = base))
+def BatchSeal.SpanValid (batch : BatchSeal D) (base : Nat) : Prop :=
+  base ≤ batch.previousLast + 1 ∧ (batch.previousLast < batch.last ∨
+    (batch.previousLast = batch.last ∧ batch.last + 1 = base))
 
-def BatchSeal.Accepted (seal : BatchSeal D) (H : D → R → D) (d0 : D)
+def BatchSeal.Accepted (batch : BatchSeal D) (H : D → R → D) (d0 : D)
     (base : Nat) (log : Nat → R) : Prop :=
-  seal.SpanValid base ∧ seal.previous = chainTo H d0 log seal.previousLast ∧
-    seal.chain = chainTo H d0 log seal.last
+  batch.SpanValid base ∧ batch.previous = chainTo H d0 log batch.previousLast ∧
+    batch.chain = chainTo H d0 log batch.last
 
 /-- Equivocation between two verified seals of one segment. Commit can vary when a seal is re-signed. -/
 def BatchSeal.Equivocates (a b : BatchSeal D) : Prop :=
@@ -365,16 +365,16 @@ def BatchSeal.Equivocates (a b : BatchSeal D) : Prop :=
 /-- Writer facts attest the commit carried by a checkpoint's batch seal. Checkpoint verification
 binds its end digest to the segment log and authenticates the signed payload. Checking the prior
 digest against a keeper's records is a separate admission step. -/
-def BatchSeal.WriterAttested (seal : BatchSeal D) (H : D → R → D) (d0 : D)
+def BatchSeal.WriterAttested (batch : BatchSeal D) (H : D → R → D) (d0 : D)
     (s : Sys K W R X) (S : Nat) : Prop :=
-  (∃ g, s.gen S = some g ∧ g.base ≤ seal.last) ∧
-  seal.chain = chainTo H d0 (s.log S) seal.last ∧
-  ∃ f ∈ s.facts, f.seg = S ∧ f.src = .writer ∧ seal.commit ≤ f.pos
+  (∃ g, s.gen S = some g ∧ g.base ≤ batch.last) ∧
+  batch.chain = chainTo H d0 (s.log S) batch.last ∧
+  ∃ f ∈ s.facts, f.seg = S ∧ f.src = .writer ∧ batch.commit ≤ f.pos
 
 /-- Checkpoint evidence (IDEAL §0.2). -/
 inductive Evidence (D : Type) where
   /-- The writer's batch seal at exactly `through`, with `commit ≥ through`. -/
-  | committed (S : Nat) (seal : BatchSeal D)
+  | committed (S : Nat) (batch : BatchSeal D)
   /-- The quorum certificate whose `E = through`, as recorded by the head chain. -/
   | sealed (S : Nat)
 
@@ -391,8 +391,8 @@ chain at a position it has committed; a certificate is the one the winning CAS r
 def Checkpoint.Verified (H : D → R → D) (d0 : D) (s : Sys K W R X) (c : Checkpoint D R) : Prop :=
   chainTo H d0 c.root c.through = c.chain ∧
   match c.evidence with
-  | .committed S seal => seal.last = c.through ∧ c.through ≤ seal.commit ∧ seal.chain = c.chain ∧
-      seal.WriterAttested H d0 s S ∧
+  | .committed S batch => batch.last = c.through ∧ c.through ≤ batch.commit ∧ batch.chain = c.chain ∧
+      batch.WriterAttested H d0 s S ∧
       -- Reachable from the head: past a declared loss, only up to its durable point.
       (∀ L, s.lost S = some L → c.through ≤ L.through)
   | .sealed S => ∃ sr, s.sealed S = some sr ∧ sr.E = c.through ∧
@@ -537,14 +537,16 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R X → Sys K W R X → Pr
   deleted in the key home (`Log::drop_segment`). -/
   | dropKey (s : Sys K W R X) (S : Nat) (c : Checkpoint D R) (sr : SealRec K)
       (hs : s.sealed S = some sr) (hv : c.Verified H d0 s) (hcov : sr.E ≤ c.through) :
-      Step H d0 s { s with keys := upd s.keys S .deleted, erased := upd s.erased S true,
+      Step H d0 s { s with
+        keys := upd s.keys S .deleted, erased := upd s.erased S true,
         now := s.now + 1 }
   /-- A genesis attempt writes its `K_S` create-only, wrapping a freshly drawn data key (one per
   attempt, `Log::prepare`). It runs in parallel with the keepers' `genesis` (either may come
   first, or fail); only the head CAS waits for both. -/
   | createKey (s : Sys K W R X) (S : Nat) (k : X) (expected : Option Nat)
       (hab : s.keys S = .absent) (hfresh : k ∉ s.drawn) :
-      Step H d0 s { s with keys := upd s.keys S (.live k),
+      Step H d0 s { s with
+        keys := upd s.keys S (.live k),
         kmade := upd s.kmade S (some (k, s.now)), keyExpected := upd s.keyExpected S expected,
         drawn := k :: s.drawn, now := s.now + 1 }
   /-- A lost or ambiguous head CAS for the prepared segment `S` (or a retried genesis attempt):

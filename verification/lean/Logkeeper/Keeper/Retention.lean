@@ -59,14 +59,15 @@ input would be admitted if the floor conjunct were dropped. -/
 theorem missing_floor_control :
     ¬ admitsAbsent 1000 1000 1000 ∧
       1000 - 1000 < genesisTtlMs ∧ 1000 ≤ min (2^64 - 1) (1000 + futureWindowMs) := by
+  unfold admitsAbsent
   decide
 
 /-- Issue time is part of the canonical header. Under the segment hash
 collision premise, changing it changes the ID signed by a Batch token. -/
 theorem changed_time_cannot_replay_batch {Header D W : Type} (issued id : Header → Nat)
     (bindsTime : ∀ a b, id a = id b → issued a = issued b)
-    {a b : Header} (changed : issued a ≠ issued b) (seal : BatchSeal D) (key : W) :
-    seal.signedPayload key (id a) ≠ seal.signedPayload key (id b) := by
+    {a b : Header} (changed : issued a ≠ issued b) (batch : BatchSeal D) (key : W) :
+    batch.signedPayload key (id a) ≠ batch.signedPayload key (id b) := by
   intro sig
   exact changed (bindsTime a b (batch_signature_binds_fields sig).1)
 
@@ -108,17 +109,17 @@ theorem retired_anchor_at_exact_evidence {K W R D X : Type} [DecidableEq K]
     {H : D → R → D} {d0 : D} {s : Sys K W R X} {c : Logkeeper.Ideal.Checkpoint D R}
     (verified : c.Verified H d0 s) :
     (∃ S sr, c.evidence = .sealed S ∧ s.sealed S = some sr ∧ c.through = sr.E) ∨
-    (∃ S seal, c.evidence = .committed S seal ∧ c.through = seal.last ∧ c.through ≤ seal.commit) := by
+    (∃ S batch, c.evidence = .committed S batch ∧ c.through = batch.last ∧ c.through ≤ batch.commit) := by
   cases evidence : c.evidence with
   | sealed S =>
     obtain ⟨sr, hsr, hend, _⟩ := (show ∃ sr, s.sealed S = some sr ∧ sr.E = c.through ∧
         chainTo H d0 (s.log S) c.through = c.chain from by
       simpa only [evidence] using verified.2)
     exact Or.inl ⟨S, sr, rfl, hsr, hend.symm⟩
-  | committed S seal =>
+  | committed S batch =>
     have h := verified.2
     rw [evidence] at h
-    exact Or.inr ⟨S, seal, rfl, h.1.symm, h.2.1⟩
+    exact Or.inr ⟨S, batch, rfl, h.1.symm, h.2.1⟩
 
 inductive AppendRefusal where
   | fenced | expired | unknown

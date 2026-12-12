@@ -455,11 +455,11 @@ theorem refresh_recovered (members : List Source) (caughtUp : Bool) (disk : Opti
     (s : Source) (perm : Permission) :
     refresh members caughtUp none ⟨disk, some ⟨s, perm⟩⟩ =
       if caughtUp = true ∧ s ∈ members then
-        ((if s ∈ members then (none, ⟨disk, some ⟨s, perm⟩⟩) else (none, revoke ⟨disk, some ⟨s, perm⟩⟩ s)).1,
-          observe (if s ∈ members then (none, ⟨disk, some ⟨s, perm⟩⟩)
-            else (none, revoke ⟨disk, some ⟨s, perm⟩⟩ s)).2 s)
+        ((none : Option Source), observe (if s ∈ members then ⟨disk, some ⟨s, perm⟩⟩
+          else revoke ⟨disk, some ⟨s, perm⟩⟩ s) s)
       else if s ∈ members then (none, ⟨disk, some ⟨s, perm⟩⟩) else (none, revoke ⟨disk, some ⟨s, perm⟩⟩ s) :=
-  rfl
+  by
+    by_cases present : s ∈ members <;> simp [refresh, recovered, fence, candidate, present]
 
 /-- A recovered incarnation absent from the verified prefix is revoked
 before the prefix is applied, whether or not the follower has caught up. -/

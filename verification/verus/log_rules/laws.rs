@@ -867,7 +867,7 @@ fn install_base_is_end_plus_one(head: HeadShape, next: NextShape, recovered: Rec
 
 // ---- Rendezvous ranking -----------------------------------------
 
-open spec fn rendezvous_precedes(scores: Seq<u64>, first: usize, second: usize) -> bool {
+spec fn rendezvous_precedes(scores: Seq<u64>, first: usize, second: usize) -> bool {
     scores[first as int] > scores[second as int]
         || (scores[first as int] == scores[second as int] && first < second)
 }
@@ -899,7 +899,6 @@ fn rendezvous_walk_is_a_ranking(scores: &[u64], mut taken: Vec<bool>, passes: us
         invariant
             ranked@.len() <= passes <= scores@.len(),
             taken@.len() == scores@.len(),
-            free.finite(),
             free.len() + ranked@.len() == scores@.len(),
             forall|j: int| #[trigger] free.contains(j)
                 <==> (0 <= j < scores@.len() && !taken@[j]),
@@ -1009,7 +1008,7 @@ struct PlacementCandidate {
 }
 
 impl PlacementCandidate {
-    open spec fn eligible(self) -> bool {
+    spec fn eligible(self) -> bool {
         self.active && !self.excluded
     }
 }
@@ -1020,7 +1019,7 @@ struct ZoneNomination {
     prefer_second: bool,
 }
 
-open spec fn lowest_eligible_bucket(candidates: Seq<PlacementCandidate>, index: usize) -> bool {
+spec fn lowest_eligible_bucket(candidates: Seq<PlacementCandidate>, index: usize) -> bool {
     &&& index < candidates.len()
     &&& candidates[index as int].eligible()
     &&& forall|j: int| 0 <= j < candidates.len() && (#[trigger] candidates[j]).eligible()
@@ -1028,14 +1027,14 @@ open spec fn lowest_eligible_bucket(candidates: Seq<PlacementCandidate>, index: 
 }
 
 impl ZoneNomination {
-    open spec fn selected(self) -> usize {
+    spec fn selected(self) -> usize {
         match self.second {
             Some(second) if self.prefer_second => second,
             _ => self.first,
         }
     }
 
-    open spec fn from_best_bucket(self, candidates: Seq<PlacementCandidate>) -> bool {
+    spec fn from_best_bucket(self, candidates: Seq<PlacementCandidate>) -> bool {
         lowest_eligible_bucket(candidates, self.first)
             && match self.second {
                 Some(second) => second != self.first && lowest_eligible_bucket(candidates, second),
@@ -1051,8 +1050,8 @@ spec fn placement_scored(nominations: Seq<Option<ZoneNomination>>) -> nat
         0
     } else {
         placement_scored(nominations.drop_last()) + match nominations.last() {
-            None => 0,
-            Some(nomination) => if nomination.second is Some { 2 } else { 1 },
+            None => 0nat,
+            Some(nomination) => if nomination.second is Some { 2nat } else { 1nat },
         }
     }
 }
@@ -1074,7 +1073,7 @@ proof fn placement_scoring_is_bounded(nominations: Seq<Option<ZoneNomination>>)
 /// keepers before ranking up to two candidates. The zone
 /// order is the ranking of zones with nominations. Compare either pair
 /// member by load and truncate that zone order to the first three.
-open spec fn placement_members(
+spec fn placement_members(
     nominations: Seq<Option<ZoneNomination>>,
     zone_order: Seq<usize>,
 ) -> Option<Seq<(usize, usize)>> {
@@ -1089,7 +1088,7 @@ open spec fn placement_members(
     }
 }
 
-open spec fn valid_placement_nominations(
+spec fn valid_placement_nominations(
     zones: Seq<Seq<PlacementCandidate>>,
     nominations: Seq<Option<ZoneNomination>>,
     zone_order: Seq<usize>,
@@ -1147,7 +1146,7 @@ proof fn choose_one_per_zone(
     }
 }
 
-open spec fn zone_has_placeable_keeper(candidates: Seq<PlacementCandidate>) -> bool {
+spec fn zone_has_placeable_keeper(candidates: Seq<PlacementCandidate>) -> bool {
     exists|i: int| 0 <= i < candidates.len() && (#[trigger] candidates[i]).eligible()
 }
 
@@ -1443,11 +1442,11 @@ struct WitnessSample {
     keeper: u128,
 }
 
-open spec fn sample_has_keeper(answers: Seq<WitnessSample>, keeper: u128) -> bool {
+spec fn sample_has_keeper(answers: Seq<WitnessSample>, keeper: u128) -> bool {
     exists|i: int| 0 <= i < answers.len() && (#[trigger] answers[i]).keeper == keeper
 }
 
-open spec fn distinct_witness_samples(answers: Seq<WitnessSample>) -> bool {
+spec fn distinct_witness_samples(answers: Seq<WitnessSample>) -> bool {
     forall|i: int, j: int| 0 <= i < j < answers.len()
         ==> (#[trigger] answers[i]).zone != (#[trigger] answers[j]).zone
             && answers[i].keeper != answers[j].keeper
@@ -1455,7 +1454,7 @@ open spec fn distinct_witness_samples(answers: Seq<WitnessSample>) -> bool {
 
 /// Per-zone reply validation has already checked the requested cell, nonce,
 /// keeper and zone. The join appends only replies from a new keeper.
-open spec fn count_witness_reply(
+spec fn count_witness_reply(
     prior: Seq<WitnessSample>,
     reply: Option<WitnessSample>,
 ) -> Seq<WitnessSample> {
@@ -1583,7 +1582,7 @@ enum WitnessRefusal {
 
 /// After filtering the counted answers by the mask from the law, the
 /// number of inlier times equals the number of distinct inlier zones.
-open spec fn witness_sample_result(inliers: Seq<i64>, refused: bool)
+spec fn witness_sample_result(inliers: Seq<i64>, refused: bool)
     -> Result<(i64, i64), WitnessRefusal>
 {
     if inliers.len() >= 2 {
@@ -1693,8 +1692,8 @@ fn witness_drops_one_stuck_answer(
 
 // ---- Hint bucket splits ----------------------------------------
 
-open spec fn split_members(members: Set<u64>, depth: u32, side: bool) -> Set<u64> {
-    Set::new(|hash: u64| members.contains(hash) && side_of(hash, depth) == side)
+spec fn split_members(members: Set<u64>, depth: u32, side: bool) -> Set<u64> {
+    members.filter(|hash: u64| side_of(hash, depth) == side)
 }
 
 /// The publisher puts each member exactly in the child that its hash names.
@@ -1787,7 +1786,7 @@ fn member_lookup_bounded(cached: u32, direct_found: bool, replies: &[BucketSeen]
 /// A trie maps (depth, prefix) to its summary kind (true for a split).
 /// Each non-root bucket has a split parent; a published split has both
 /// children. The empty map is a zone before its root is written.
-open spec fn complete_bucket_trie(trie: Map<(u32, u64), bool>) -> bool {
+spec fn complete_bucket_trie(trie: Map<(u32, u64), bool>) -> bool {
     forall|bucket: (u32, u64)| #[trigger] trie.dom().contains(bucket) ==> {
         let (depth, prefix) = bucket;
         &&& depth <= 64
@@ -1803,7 +1802,7 @@ open spec fn complete_bucket_trie(trie: Map<(u32, u64), bool>) -> bool {
     }
 }
 
-open spec fn target_bucket_seen(trie: Map<(u32, u64), bool>, target: u64, depth: u32) -> BucketSeen {
+spec fn target_bucket_seen(trie: Map<(u32, u64), bool>, target: u64, depth: u32) -> BucketSeen {
     let bucket = (depth, prefix_of(target, depth));
     if !trie.dom().contains(bucket) {
         BucketSeen::Missing
@@ -1879,7 +1878,7 @@ proof fn walk_finds_leaf_from(
         target_bucket_seen(trie, target, leaf) == BucketSeen::Leaf,
     ensures
         walk_trie(trie, target, depth, descending, budget)
-            == TrieWalkResult::Found { depth: leaf, prefix: prefix_of(target, leaf) },
+            == (TrieWalkResult::Found { depth: leaf, prefix: prefix_of(target, leaf) }),
     decreases budget,
 {
     assert(budget > 0);
@@ -1908,7 +1907,7 @@ proof fn walk_finds_leaf(trie: Map<(u32, u64), bool>, target: u64, cached: u32, 
         target_bucket_seen(trie, target, leaf) == BucketSeen::Leaf,
     ensures
         walk_trie(trie, target, cached, false, MAX_BUCKET_READS as nat)
-            == TrieWalkResult::Found { depth: leaf, prefix: prefix_of(target, leaf) },
+            == (TrieWalkResult::Found { depth: leaf, prefix: prefix_of(target, leaf) }),
 {
     walk_finds_leaf_from(trie, target, cached, false, leaf, MAX_BUCKET_READS as nat);
 }
@@ -1920,7 +1919,7 @@ proof fn walk_without_root(trie: Map<(u32, u64), bool>, target: u64, depth: u32,
         !trie.dom().contains((0u32, 0u64)),
         walk_measure(depth, false) < budget,
     ensures
-        walk_trie(trie, target, depth, false, budget) == TrieWalkResult::Empty { depth: 0 },
+        walk_trie(trie, target, depth, false, budget) == (TrieWalkResult::Empty { depth: 0 }),
     decreases budget,
 {
     assert(budget > 0 && target_bucket_seen(trie, target, 0) == BucketSeen::Missing);
@@ -1975,11 +1974,11 @@ enum ComparedSealValue {
     Tip,
 }
 
-open spec fn held_digest_differs(held: Option<u64>, signed: u64) -> bool {
+spec fn held_digest_differs(held: Option<u64>, signed: u64) -> bool {
     (held is Some) && held != Some(signed)
 }
 
-open spec fn compares_same_end_seal(path: KeeperSealPath) -> bool {
+spec fn compares_same_end_seal(path: KeeperSealPath) -> bool {
     path == KeeperSealPath::Beacon || path == KeeperSealPath::DuplicateAppend
 }
 
@@ -2041,11 +2040,11 @@ fn held_equivocation_refusal<State>(
     None
 }
 
-open spec fn adjacent_spans(a: SealSpan, b: SealSpan) -> bool {
+spec fn adjacent_spans(a: SealSpan, b: SealSpan) -> bool {
     a.last == b.previous_last && a.last < b.last
 }
 
-open spec fn span_holds(span: SealSpan, position: u64) -> bool {
+spec fn span_holds(span: SealSpan, position: u64) -> bool {
     span.previous_last < position <= span.last
 }
 
@@ -2056,7 +2055,7 @@ fn seal_rules_match_spans(a: SealSpan, b: SealSpan, position: u64, linked: bool)
     assert(held == span_holds(b, position));
 }
 
-open spec fn spans_link_in_order(spans: Seq<SealSpan>) -> bool {
+spec fn spans_link_in_order(spans: Seq<SealSpan>) -> bool {
     forall|i: int| 1 <= i < spans.len() ==> #[trigger] adjacent_spans(spans[i - 1], spans[i])
 }
 
@@ -2128,7 +2127,7 @@ proof fn chain_of_links(spans: Seq<SealSpan>, position: u64)
     };
 }
 
-open spec fn record_chain<D, R>(
+spec fn record_chain<D, R>(
     step: spec_fn(D, R) -> D,
     states: Seq<D>,
     records: Seq<R>,
@@ -2139,7 +2138,7 @@ open spec fn record_chain<D, R>(
     &&& forall|i: int| 0 <= i < end ==> (#[trigger] states[i + 1]) == step(states[i], records[i])
 }
 
-open spec fn record_hash_collision_at<D, R>(
+spec fn record_hash_collision_at<D, R>(
     step: spec_fn(D, R) -> D,
     left: Seq<D>,
     left_records: Seq<R>,
@@ -2210,7 +2209,7 @@ struct ModeledSeal {
     commit: u64,
 }
 
-open spec fn seals_conflict(a: ModeledSeal, b: ModeledSeal) -> bool {
+spec fn seals_conflict(a: ModeledSeal, b: ModeledSeal) -> bool {
     if a.span.last == b.span.last {
         a.span.previous_last != b.span.previous_last || a.previous != b.previous
             || a.chain != b.chain || a.plain_root != b.plain_root
@@ -2309,7 +2308,7 @@ fn same_span_different_plain_roots_conflict(held: ModeledSeal, other_root: u64, 
     assert(admits == ResealAdmission::Admit);
 }
 
-open spec fn seal_is_from_batch(
+spec fn seal_is_from_batch(
     seal: ModeledSeal,
     spans: Seq<SealSpan>,
     digests: spec_fn(u64) -> u64,
@@ -2374,12 +2373,12 @@ fn honest_never_equivocates(
     conflict
 }
 
-open spec fn proper_seal_span(seal: ModeledSeal) -> bool {
+spec fn proper_seal_span(seal: ModeledSeal) -> bool {
     seal.span.previous_last <= seal.span.last
         && (seal.span.previous_last == seal.span.last ==> seal.previous == seal.chain)
 }
 
-open spec fn seal_disagreement(a: ModeledSeal, b: ModeledSeal) -> bool {
+spec fn seal_disagreement(a: ModeledSeal, b: ModeledSeal) -> bool {
     ||| (a.span.last == b.span.last
         && (a.span.previous_last != b.span.previous_last || a.previous != b.previous
             || a.chain != b.chain || a.plain_root != b.plain_root))
@@ -2399,7 +2398,7 @@ fn disagreement_is_evident(a: ModeledSeal, b: ModeledSeal) -> (conflict: bool)
     modeled_seals_equivocate(a, b)
 }
 
-open spec fn seal_disputes_at(seal: ModeledSeal, at: u64, digest: u64) -> bool {
+spec fn seal_disputes_at(seal: ModeledSeal, at: u64, digest: u64) -> bool {
     seal.span.last >= at && ((seal.span.last == at && seal.chain != digest)
         || (seal.span.previous_last == at && seal.previous != digest))
 }
@@ -2443,7 +2442,7 @@ fn held_equivocation_evidence(
 
 // ---- EQUIV-RECOVER bound on the quorum-held chain --------------------------
 
-open spec fn recovery_link_at(
+spec fn recovery_link_at(
     seals: Seq<ModeledSeal>,
     index: int,
     anchor: u64,
@@ -2459,7 +2458,7 @@ open spec fn recovery_link_at(
         && seals[index].previous == chain
 }
 
-open spec fn verified_recovery_prefix(
+spec fn verified_recovery_prefix(
     seals: Seq<ModeledSeal>,
     count: int,
     anchor: u64,
@@ -2504,7 +2503,7 @@ proof fn extend_recovery_prefix(
     };
 }
 
-open spec fn recovery_prefix_holds(seals: Seq<ModeledSeal>, count: int, position: u64) -> bool {
+spec fn recovery_prefix_holds(seals: Seq<ModeledSeal>, count: int, position: u64) -> bool {
     exists|i: int| 0 <= i < count && #[trigger] span_holds(seals[i].span, position)
 }
 
@@ -2539,7 +2538,7 @@ proof fn recovery_prefix_covers(
     assert(span_holds(seals[i].span, position));
 }
 
-open spec fn member_confirms_held_end(
+spec fn member_confirms_held_end(
     seals: Seq<ModeledSeal>,
     count: usize,
     anchor: u64,

@@ -153,15 +153,15 @@ theorem drop_requires_cover {s s' : Sys K W R X} (hstep : Step H d0 s s') {S : N
     by_cases e : S = S'
     · subst e; exact ⟨c, sr, hs, hv, hcov⟩
     · simp [upd_apply, e, hbefore] at hafter
-  | _ => simp_all
+  | _ => exact False.elim (Bool.false_ne_true (hbefore.symm.trans hafter))
 
 /-- A verified committed checkpoint is bound to the exact seal end, the writer's
 attested commit and the end digest of the signed batch. -/
 theorem checkpoint_committed_fields {s : Sys K W R X} {c : Checkpoint D R}
-    {S : Nat} {seal : BatchSeal D} (he : c.evidence = .committed S seal)
+    {S : Nat} {batch : BatchSeal D} (he : c.evidence = .committed S batch)
     (hv : c.Verified H d0 s) :
-    seal.last = c.through ∧ c.through ≤ seal.commit ∧ seal.chain = c.chain ∧
-      seal.chain = chainTo H d0 (s.log S) c.through := by
+    batch.last = c.through ∧ c.through ≤ batch.commit ∧ batch.chain = c.chain ∧
+      batch.chain = chainTo H d0 (s.log S) c.through := by
   have h := hv.2
   rw [he] at h
   obtain ⟨hlast, hcommit, hchain, ⟨_, hbatch, _⟩, _⟩ := h

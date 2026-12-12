@@ -52,7 +52,8 @@ theorem distinct_iff (parent : DbRef) (successors : List Successor) :
       · exact parentOk
       · exact parents child earlier
     · rintro ⟨parents, unique, pairs⟩
-      exact ⟨⟨parents _ (by simp), unique⟩, fun child h => parents child (by simp [h]), pairs⟩
+      exact ⟨⟨parents (db, digest) List.mem_cons_self, unique⟩,
+        fun child h => parents child (List.mem_cons_of_mem _ h), pairs⟩
 
 theorem valid_metadata_iff (parent : DbRef) (successors : List Successor) :
     valid parent successors = true ↔ successors.length ≤ maxSuccessors ∧

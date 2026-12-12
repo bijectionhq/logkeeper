@@ -104,7 +104,8 @@ theorem inv_keys {s : Sys K W R X} (h : Inv s) (keys : Nat → KeyState X)
     (kmade : Nat → Option (X × Nat)) (keyExpected : Nat → Option Nat)
     (drawn : List X) (orphan : Nat → Option Nat)
     (erased : Nat → Bool) :
-    Inv { s with keys := keys, kmade := kmade, keyExpected := keyExpected, drawn := drawn,
+    Inv { s with
+      keys := keys, kmade := kmade, keyExpected := keyExpected, drawn := drawn,
       orphan := orphan, erased := erased, now := s.now + 1 } := by
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
@@ -462,7 +463,7 @@ theorem inv_endCold {s : Sys K W R X} (h : Inv s) (through : Nat) (root : Nat �
       have hroot : nextRoot = root := hnext
       subst nextRoot
       simp only [HeadOk, Sys.endCold, Next.toHead]
-      exact ⟨rfl, hag, hall⟩
+      exact ⟨True.intro, hag, hall⟩
   refine ⟨h.inst_gen, ?_, h.inst_inj, ?_, h.acc_bounds, h.cert, h.sealed_shape,
     h.order, hHead, ?_, ?_, h.cseen_le, h.wcommit_src, ?_, h.resp_ok, ?_, h.wlen_base,
     h.gone_gen, ?_, h.lost_unique⟩
@@ -864,7 +865,7 @@ theorem Inv.verified_history {H : D → R → D} {d0 : D} {s : Sys K W R X} (h :
     (c.through ≤ s.frontier ∨ ∃ S, s.head = .hot S ∧ Committed s S c.through) := by
   obtain ⟨_, hev⟩ := hv
   cases he : c.evidence with
-  | committed S seal =>
+  | committed S batch =>
     rw [he] at hev
     obtain ⟨hlast, hcommit, hseal, ⟨_, hbatch, f, hf, hseg, _, hfcommit⟩, hlost⟩ := hev
     have hle : c.through ≤ f.pos := Nat.le_trans hcommit hfcommit
