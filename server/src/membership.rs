@@ -3,6 +3,7 @@
 
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use logkeeper_contract::{
     CellId, IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SourceIncarnation,
 };
@@ -12,7 +13,7 @@ use logkeeper_proto::{
     KeeperPresence, LeaseDirectory, Objects, RangeId, RegisterError, ViewChanges, ViewFollower,
     ViewSnapshot, ViewUpdate,
 };
-use tokio::{task::JoinSet, time::Instant};
+use tokio::time::Instant;
 
 use crate::{
     forwarding::{DirectoryDiscovery, PoolDemand, RoutingPublisher, RoutingUpdate},
@@ -25,7 +26,7 @@ pub(crate) struct Membership {
     identity: Arc<ReloadingIdentity>,
     keeper: KeeperId,
     demand: Arc<PoolDemand>,
-    routing: Arc<RoutingPublisher>,
+    routing: RoutingPublisher,
 }
 
 struct PoolView {
@@ -58,7 +59,7 @@ impl Membership {
             identity,
             keeper,
             demand,
-            routing: Arc::new(routing),
+            routing,
         };
         // One startup pass to recover assigned routes and retained source
         // work before any traffic. Dormant configured scopes open no follower.
@@ -88,11 +89,7 @@ impl Membership {
             .or_insert_with(|| PoolView::new(scope, &self.objects, &self.identity, recovering));
     }
 
-    pub(crate) async fn run(
-        mut self,
-        store: Arc<SegmentStore>,
-        period: Duration,
-    ) -> io::Result<()> {
+    pub(crate) async fn run(mut self, store: &SegmentStore, period: Duration) {
         loop {
             for pool in self.demand.take() {
                 self.activate(self.scope(pool), false);
@@ -101,7 +98,7 @@ impl Membership {
                 self.demand.changed().await;
                 continue;
             }
-            self.refresh(&store).await?;
+            self.refresh(store).await;
             tokio::select! {
                 () = self.demand.changed() => {}
                 () = tokio::time::sleep(period) => {}
@@ -109,54 +106,38 @@ impl Membership {
         }
     }
 
-    async fn refresh(&mut self, store: &Arc<SegmentStore>) -> io::Result<()> {
-        let presence = match KeeperPresence::read(
-            self.objects.as_ref(),
-            self.demand.cell(),
-            self.keeper,
-            self.identity.as_ref(),
-        )
-        .await
-        {
-            Ok(presence) => Arc::new(presence),
-            Err(error) => {
-                self.routing.metrics.lease_failed(&error);
-                return Ok(());
-            }
-        };
+    async fn refresh(&mut self, store: &SegmentStore) {
+        let identity = self.identity.as_ref();
+        let objects = self.objects.as_ref();
+        let presence =
+            match KeeperPresence::read(objects, self.demand.cell(), self.keeper, identity).await {
+                Ok(presence) => presence,
+                Err(error) => {
+                    self.routing.metrics.lease_failed(&error);
+                    return;
+                }
+            };
         let mut proposals: HashMap<_, _> = self
             .routing
             .proposals()
             .into_iter()
             .map(|proposal| (proposal.scope, (proposal.view, proposal.changes)))
             .collect();
-        let mut turns = JoinSet::new();
-        for (pool, mut view) in self.views.drain() {
+        let routing = &self.routing;
+        let mut turns = FuturesUnordered::new();
+        for view in self.views.values_mut() {
             let proposal = proposals.remove(&view.scope);
+            let presence = presence.as_ref();
             let requested = self.demand.recent(&view.scope.pool);
-            let presence = presence.clone();
-            let store = store.clone();
-            let identity = self.identity.clone();
-            let objects = self.objects.clone();
-            let routing = self.routing.clone();
-            turns.spawn(async move {
+            turns.push(async move {
                 view.turn(
-                    objects.as_ref(),
-                    &identity,
-                    &store,
-                    presence.as_ref().as_ref(),
-                    &routing,
-                    proposal,
-                    requested,
+                    objects, identity, store, presence, routing, proposal, requested,
                 )
                 .await;
-                (pool, view)
             });
         }
-        while let Some(turn) = turns.join_next().await {
-            let (pool, view) = turn.map_err(io::Error::other)?;
-            self.views.insert(pool, view);
-        }
+        while turns.next().await.is_some() {}
+        drop(turns);
 
         let idle: Vec<_> = self
             .views
@@ -174,7 +155,6 @@ impl Membership {
                 self.demand.request(&scope);
             }
         }
-        Ok(())
     }
 }
 
