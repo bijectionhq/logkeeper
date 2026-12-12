@@ -15,6 +15,10 @@ pub enum TransportError {
     Unreachable,
     TimedOut,
     Protocol(String),
+    /// The keeper's addresses were refused before any was dialed: member
+    /// networking is IPv6 only (R128), so an IPv4 or IPv4-mapped address is
+    /// never dialed. Nothing was sent.
+    NotMember(logkeeper_proto::MemberAddressError),
 }
 
 /// The client side of the keeper wire. Calls run on mTLS sessions opened

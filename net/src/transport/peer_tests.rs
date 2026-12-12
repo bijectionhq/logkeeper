@@ -227,7 +227,7 @@ async fn a_node_is_disconnected_at_its_certificates_end_and_reconnects_with_its_
     let acceptor = keeper(&issuer, &roots, 1, PoolId::KEEPERS)
         .acceptor()
         .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let discovery = Arc::new(StaticDiscovery::new([(
         id,
         listener.local_addr().unwrap().to_string(),
@@ -300,7 +300,7 @@ async fn a_node_leaves_a_keepers_connection_at_the_keepers_certificate_end_and_d
         &key,
     );
     let reloading = Arc::new(files.load());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let discovery = Arc::new(StaticDiscovery::new([(
         id,
         listener.local_addr().unwrap().to_string(),

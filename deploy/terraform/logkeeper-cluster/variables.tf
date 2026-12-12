@@ -62,6 +62,32 @@ variable "client_security_group_ids" {
   }
 }
 
+variable "trusted_prefix_list_ids" {
+  description = "IPv6 managed prefix lists (gateway aggregates, Home) permitted to connect to TCP 5448. Member networking is IPv6 only (R128): an IPv4 prefix list is refused."
+  type        = set(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for id in var.trusted_prefix_list_ids : can(regex("^pl-[0-9a-f]+$", id))])
+    error_message = "Each trusted prefix list is a managed prefix list ID (pl-...)."
+  }
+}
+
+variable "peer_ipv6_cidrs" {
+  description = "Peer IPv6 CIDR blocks permitted to connect to TCP 5448. Member networking is IPv6 only (R128): IPv4 and IPv4-mapped blocks are refused."
+  type        = set(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition = alltrue([for cidr in var.peer_ipv6_cidrs :
+      can(cidrhost(cidr, 0)) && strcontains(cidr, ":") && !startswith(lower(cidr), "::ffff:")
+    ])
+    error_message = "Each peer CIDR must be an IPv6 CIDR block (not IPv4 or IPv4-mapped)."
+  }
+}
+
 variable "instance_type" {
   description = "Qualified arm64 or x86_64 Nitro EC2 type with exactly one local NVMe SSD."
   type        = string

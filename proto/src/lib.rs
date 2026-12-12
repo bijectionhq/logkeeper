@@ -5,6 +5,7 @@
 mod directory;
 mod hint;
 mod hint_trie;
+mod member;
 mod objects;
 mod owner;
 mod presence;
@@ -18,6 +19,7 @@ pub use hint::{
     hint_object_key, hint_prefix, hint_zone_prefix,
 };
 pub use hint_trie::{index_hint, join_leaf, walk_leaf};
+pub use member::{MemberAddressError, member_address, member_endpoint};
 pub use objects::{Bucket, Condition, Objects, RegisterError, Tag, TaggedObject, Versioning};
 pub use owner::{OwnerHold, OwnerMutation, OwnerRefusal, OwnerReply, OwnerRequest};
 pub use presence::KeeperPresence;

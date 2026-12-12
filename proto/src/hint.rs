@@ -39,10 +39,11 @@ pub struct KeeperHint {
     pub keeper: KeeperId,
     /// The zone its certificate names.
     pub zone: Zone,
-    /// Every `host:port` its segment wire is reachable at, IPv4 and IPv6
-    /// alike, in canonical order ([`canonical_addresses`]): sorted, distinct,
-    /// at least one and at most [`MAX_HINT_ADDRESSES`]. A node dials its
-    /// preferred family first and falls back to the others.
+    /// Every IPv6 endpoint its segment wire is reachable at, each the
+    /// canonical text of a literal `[v6]:port` ([`crate::member_endpoint`]:
+    /// never IPv4 or IPv4-mapped, R128), in canonical order
+    /// ([`canonical_addresses`]): sorted, distinct, at least one and at most
+    /// [`MAX_HINT_ADDRESSES`]. A node tries them in order.
     pub addresses: Vec<String>,
     /// Genesis formats it reads.
     pub formats: Vec<u16>,
@@ -60,9 +61,9 @@ pub struct KeeperHint {
     pub capacity: u64,
 }
 
-/// The keeper advertisement format tag. v8 carries the keeper's whole
-/// address set (dual stack) where v7 carried one address.
-const TAG: &[u8] = b"logkeeper/keeper-hint/v8\0";
+/// The keeper advertisement format tag. v9 has v8's layout (a set of
+/// addresses) but accepts only IPv6 member endpoints (R128); v8 is not read.
+const TAG: &[u8] = b"logkeeper/keeper-hint/v9\0";
 
 /// The most addresses one hint carries.
 pub const MAX_HINT_ADDRESSES: usize = 16;
@@ -78,13 +79,14 @@ pub fn canonical_addresses<S: Into<String>>(addresses: impl IntoIterator<Item = 
 }
 
 /// Whether `addresses` is a canonical set a hint can carry: at least one and
-/// at most [`MAX_HINT_ADDRESSES`], strictly increasing, each non-empty and
-/// within the wire's u16 length.
+/// at most [`MAX_HINT_ADDRESSES`], strictly increasing, each the canonical
+/// text of an IPv6 member endpoint ([`crate::member_endpoint`]; an IPv4 or
+/// IPv4-mapped address, a host name or non-canonical text is refused).
 pub fn addresses_encodable(addresses: &[String]) -> bool {
     (1..=MAX_HINT_ADDRESSES).contains(&addresses.len())
-        && addresses
-            .iter()
-            .all(|address| !address.is_empty() && address.len() <= usize::from(u16::MAX))
+        && addresses.iter().all(|address| {
+            crate::member_endpoint(address).is_ok_and(|endpoint| endpoint.to_string() == *address)
+        })
         && addresses.windows(2).all(|pair| pair[0] < pair[1])
 }
 
@@ -150,7 +152,8 @@ impl KeeperHint {
     }
 
     /// Encodes the advertisement, refusing fields outside their wire widths
-    /// and an address set that is empty, too large or not canonical. The
+    /// and an address set that is empty, too large, not canonical or not
+    /// IPv6 member endpoints ([`addresses_encodable`]). The
     /// addresses are a u16 count, then each a u16 length and its bytes.
     pub fn bytes(&self) -> Option<Vec<u8>> {
         if !addresses_encodable(&self.addresses) {
@@ -535,11 +538,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hints_round_trip_and_refuse_old_v5() {
+    fn hints_round_trip_and_refuse_old_tags() {
         let hint = KeeperHint::of(
             KeeperId(7),
             Zone::new("a").unwrap(),
-            ["127.0.0.1:7000"],
+            ["[::1]:7000"],
             HintState::Active,
             5_000,
             100,
@@ -548,22 +551,40 @@ mod tests {
         assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
         assert!(hint.eligible(4_999));
         assert!(!hint.eligible(5_000));
-        // The old v5 and v7 tags are refused.
-        for old_tag in [&b"logkeeper/keeper-hint/v5\0"[..], b"logkeeper/keeper-hint/v7\0"] {
+        // The old v5, v7 and v8 tags are refused.
+        for old_tag in [
+            &b"logkeeper/keeper-hint/v5\0"[..],
+            b"logkeeper/keeper-hint/v7\0",
+            b"logkeeper/keeper-hint/v8\0",
+        ] {
             let mut old = old_tag.to_vec();
             old.extend_from_slice(&bytes[TAG.len()..]);
             assert_eq!(KeeperHint::decode(&old), None);
         }
     }
 
-    /// A dual-stack keeper's hint carries its IPv4 and IPv6 addresses in
-    /// canonical order; a single-address hint is a set of one; v7's single
-    /// address field is not read.
+    /// The v9 bytes of a hint whose address list is `addresses`, written
+    /// without the encoder's checks, with `tail`'s formats, times, load and
+    /// state.
+    fn forge(addresses: &[String], tail: &[u8]) -> Vec<u8> {
+        let mut forged = TAG.to_vec();
+        forged.extend_from_slice(&7u128.to_be_bytes());
+        put_str(&mut forged, "a").unwrap();
+        forged.extend_from_slice(&(addresses.len() as u16).to_be_bytes());
+        for address in addresses {
+            put_str(&mut forged, address).unwrap();
+        }
+        forged.extend_from_slice(&tail[tail.len() - (2 + 2 + 8 * 4 + 1)..]);
+        forged
+    }
+
+    /// A keeper's hint carries its IPv6 endpoints in canonical order; a
+    /// single-address hint is a set of one.
     #[test]
-    fn hints_carry_every_address_of_a_dual_stack_keeper() {
+    fn hints_carry_every_ipv6_endpoint_of_a_keeper() {
         let zone = Zone::new("a").unwrap();
-        let v4 = "10.0.1.17:5448";
-        let v6 = "[fd00:ec2::17]:5448";
+        let first = "[fd00:ec2::17]:5448";
+        let second = "[fd00:ec2::18]:5448";
         let hint = |addresses: &[&str]| {
             KeeperHint::of(
                 KeeperId(7),
@@ -574,53 +595,81 @@ mod tests {
                 1,
             )
         };
-        let both = hint(&[v6, v4, v6]);
-        assert_eq!(both.addresses, vec![v4.to_owned(), v6.to_owned()]);
+        let both = hint(&[second, first, second]);
+        assert_eq!(both.addresses, vec![first.to_owned(), second.to_owned()]);
         let bytes = both.bytes().unwrap();
         assert_eq!(KeeperHint::decode(&bytes), Some(both.clone()));
-        assert_eq!(hint(&[v4, v6]).bytes().unwrap(), bytes);
+        assert_eq!(hint(&[first, second]).bytes().unwrap(), bytes);
 
-        // One address, either family, is a set of one.
-        for single in [v4, v6] {
-            let one = hint(&[single]);
-            assert_eq!(one.addresses, vec![single.to_owned()]);
-            assert_eq!(KeeperHint::decode(&one.bytes().unwrap()), Some(one));
-        }
+        let one = hint(&[first]);
+        assert_eq!(one.addresses, vec![first.to_owned()]);
+        assert_eq!(KeeperHint::decode(&one.bytes().unwrap()), Some(one));
 
         // Empty, non-canonical, duplicate, oversized or empty-entry sets
         // neither encode nor decode.
         let refused = |addresses: Vec<String>| {
             let mut bad = both.clone();
             bad.addresses = addresses;
-            assert!(bad.bytes().is_none());
-            let mut forged = TAG.to_vec();
-            forged.extend_from_slice(&7u128.to_be_bytes());
-            put_str(&mut forged, "a").unwrap();
-            forged.extend_from_slice(&(bad.addresses.len() as u16).to_be_bytes());
-            for address in &bad.addresses {
-                put_str(&mut forged, address).unwrap();
-            }
-            forged.extend_from_slice(&bytes[bytes.len() - (2 + 2 + 8 * 4 + 1)..]);
-            assert_eq!(KeeperHint::decode(&forged), None);
+            assert!(bad.bytes().is_none(), "{:?}", bad.addresses);
+            assert_eq!(KeeperHint::decode(&forge(&bad.addresses, &bytes)), None);
         };
         refused(Vec::new());
-        refused(vec![v6.to_owned(), v4.to_owned()]);
-        refused(vec![v4.to_owned(), v4.to_owned()]);
+        refused(vec![second.to_owned(), first.to_owned()]);
+        refused(vec![first.to_owned(), first.to_owned()]);
         refused(vec![String::new()]);
-        let mut too_many: Vec<String> = (0..=MAX_HINT_ADDRESSES)
-            .map(|i| format!("10.0.0.{i}:5448"))
+        let mut too_many: Vec<String> = (1..=MAX_HINT_ADDRESSES + 1)
+            .map(|i| format!("[fd00::{i:x}]:5448"))
             .collect();
         too_many.sort_unstable();
         refused(too_many);
+        // Non-canonical text of a valid endpoint.
+        refused(vec!["[FD00:EC2::17]:5448".to_owned()]);
+        refused(vec!["[fd00:ec2:0::17]:5448".to_owned()]);
 
-        // The v7 layout (one address string where v8 has a count) under the
-        // v8 tag does not decode.
+        // The v7 layout (one address string where v9 has a count) under the
+        // v9 tag does not decode.
         let mut v7_layout = TAG.to_vec();
         v7_layout.extend_from_slice(&7u128.to_be_bytes());
         put_str(&mut v7_layout, "a").unwrap();
-        put_str(&mut v7_layout, v4).unwrap();
+        put_str(&mut v7_layout, first).unwrap();
         v7_layout.extend_from_slice(&bytes[bytes.len() - (2 + 2 + 8 * 4 + 1)..]);
         assert_eq!(KeeperHint::decode(&v7_layout), None);
+    }
+
+    /// R128: a hint naming an IPv4 or IPv4-mapped address, a host name, or
+    /// a non-endpoint, alone or beside an IPv6 endpoint, neither encodes
+    /// nor decodes.
+    #[test]
+    fn a_hint_with_an_ipv4_address_neither_encodes_nor_decodes() {
+        let v6 = "[fd00::17]:5448";
+        let good = KeeperHint::of(
+            KeeperId(7),
+            Zone::new("a").unwrap(),
+            [v6],
+            HintState::Active,
+            5_000,
+            1,
+        );
+        let bytes = good.bytes().unwrap();
+        for bad in [
+            "10.0.1.17:5448",
+            "127.0.0.1:5448",
+            "[::ffff:10.0.1.17]:5448",
+            "keeper-a:5448",
+            "[::]:5448",
+            "[fd00::17]:0",
+        ] {
+            for addresses in [vec![bad.to_owned()], canonical_addresses([bad, v6])] {
+                let mut hint = good.clone();
+                hint.addresses = addresses.clone();
+                assert!(hint.bytes().is_none(), "{addresses:?} encoded");
+                assert_eq!(
+                    KeeperHint::decode(&forge(&addresses, &bytes)),
+                    None,
+                    "{addresses:?} decoded"
+                );
+            }
+        }
     }
 
     #[test]
@@ -628,7 +677,7 @@ mod tests {
         let mut hint = KeeperHint::of(
             KeeperId(7),
             Zone::new("a").unwrap(),
-            ["h:1"],
+            ["[::1]:1"],
             HintState::Draining,
             5_000,
             10,
@@ -686,7 +735,7 @@ mod tests {
         KeeperHint::of(
             KeeperId(k),
             Zone::new("a").unwrap(),
-            ["h:1"],
+            ["[::1]:1"],
             HintState::Active,
             expires,
             1,

@@ -117,6 +117,8 @@ pub(super) async fn bind(
     let Some(address) = address else {
         return Ok(None);
     };
+    // IPv6 only, like the segment wire (R128); `[::1]` in deployments.
+    let address = crate::config::listen_address("metrics_listen", address)?;
     let token = token_file.map(load_token).transpose()?;
     if !address.ip().is_loopback() && token.is_none() {
         return Err(io::Error::new(
@@ -124,7 +126,7 @@ pub(super) async fn bind(
             "metrics_listen requires a loopback address or metrics_bearer_token_file",
         ));
     }
-    let socket = TcpListener::bind(address).await?;
+    let socket = crate::config::bind_ipv6_only(address)?;
     Ok(Some(MetricsListener { socket, token }))
 }
 
@@ -408,13 +410,23 @@ mod metrics_tests {
 
     #[tokio::test]
     async fn a_bearer_token_protects_get_and_head() {
-        let all_interfaces = "0.0.0.0:0".parse().unwrap();
+        let all_interfaces = "[::]:0".parse().unwrap();
         assert!(bind(Some(all_interfaces), None).await.is_err());
-
+        // IPv4 is refused even with a token (R128).
         let dir = tempfile::tempdir().unwrap();
+        let ipv4_token = dir.path().join("ipv4-token");
+        std::fs::write(&ipv4_token, b"example.token\n").unwrap();
+        for ipv4 in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let error = bind(Some(ipv4.parse().unwrap()), Some(&ipv4_token))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
         let token_file = dir.path().join("token");
         std::fs::write(&token_file, b"example.token\n").unwrap();
-        let listener = bind(Some("127.0.0.1:0".parse().unwrap()), Some(&token_file))
+        let listener = bind(Some("[::1]:0".parse().unwrap()), Some(&token_file))
             .await
             .unwrap()
             .unwrap();

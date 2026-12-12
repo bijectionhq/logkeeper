@@ -2,10 +2,11 @@
 //! process wires together around a `logkeeper_keeper::SegmentStore`.
 //!
 //! - the keeper's [`Config`] (read from JSON, unknown fields refused; its
-//!   [`HintConfig`]) and
-//!   [`Config::bind`] (its listeners) and [`Config::serve`]: the segment store, the identity reload, hint and
-//!   metrics tasks, and the accept loop over `logkeeper-net`, which reaches
-//!   the store through `logkeeper_net::SegmentService`;
+//!   [`HintConfig`]; IPv6 member addresses only, else [`AddressRefused`]),
+//!   [`Config::bind`] (its IPv6-only listener) and [`Config::serve`]: the
+//!   segment store, the identity reload, hint and metrics tasks, and the
+//!   accept loop over `logkeeper-net`, which admits IPv6 peers only and
+//!   reaches the store through `logkeeper_net::SegmentService`;
 //! - `hints`: the keeper's advertising round;
 //! - `metrics`: the Prometheus exporter.
 //!
@@ -26,4 +27,4 @@ mod serve;
 mod service;
 
 pub(crate) use advance_forwarder::{AdvanceDelivery, AdvanceForwarder};
-pub use config::{AdvanceDirectoryConfig, Config, HintConfig};
+pub use config::{AddressRefused, AdvanceDirectoryConfig, Config, HintConfig};

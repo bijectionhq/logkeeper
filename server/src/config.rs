@@ -1,9 +1,10 @@
 //! Configuration read by the keeper process.
 
 use logkeeper_contract::{PoolId, Zone};
+use logkeeper_proto::{MemberAddressError, member_address, member_endpoint};
 use std::{
-    io,
-    net::SocketAddr,
+    fmt, io,
+    net::{SocketAddr, SocketAddrV6},
     path::{Path, PathBuf},
 };
 
@@ -11,6 +12,65 @@ use tokio::net::{TcpListener, TcpSocket};
 
 fn display_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+/// A configured address refused because member networking is IPv6 only
+/// (R128). It is the inner error of the `InvalidInput` [`io::Error`] that
+/// [`Config::read`], [`Config::validate`], [`Config::bind`] and
+/// [`Config::serve`] return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressRefused {
+    /// The configuration field: `listen`, `metrics_listen` or
+    /// `hints.advertise`.
+    pub field: &'static str,
+    /// The address as configured.
+    pub address: String,
+    pub reason: MemberAddressError,
+}
+
+impl fmt::Display for AddressRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}: {}", self.field, self.address, self.reason)
+    }
+}
+
+impl std::error::Error for AddressRefused {}
+
+impl AddressRefused {
+    pub(crate) fn error(
+        field: &'static str,
+        address: impl fmt::Display,
+        reason: MemberAddressError,
+    ) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            Self {
+                field,
+                address: address.to_string(),
+                reason,
+            },
+        )
+    }
+}
+
+/// `address` as the IPv6 listener of `field`.
+pub(crate) fn listen_address(
+    field: &'static str,
+    address: SocketAddr,
+) -> io::Result<SocketAddrV6> {
+    member_address(address).map_err(|reason| AddressRefused::error(field, address, reason))
+}
+
+/// Binds an IPv6-only listener (`IPV6_V6ONLY` on, so no IPv4 peer can
+/// arrive as an IPv4-mapped address). Like `TcpListener::bind`, a Unix
+/// socket reuses the address. Call within the Tokio runtime.
+pub(crate) fn bind_ipv6_only(address: SocketAddrV6) -> io::Result<TcpListener> {
+    let socket = TcpSocket::new_v6()?;
+    socket2::SockRef::from(&socket).set_only_v6(true)?;
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(SocketAddr::V6(address))?;
+    socket.listen(1024)
 }
 
 fn default_identity_reload_ms() -> u64 {
@@ -24,21 +84,18 @@ fn default_identity_reload_ms() -> u64 {
 pub struct Config {
     /// Must match the certificate's `urn:logkeeper:node` UUID.
     pub keeper: uuid::Uuid,
-    /// The segment wire's listener. The unspecified IPv6 address, `[::]:p`,
-    /// binds one dual-stack socket (`IPV6_V6ONLY` off) that serves IPv4 and
-    /// IPv6; `0.0.0.0:p` serves IPv4 only.
+    /// The segment wire's listener: an IPv6 socket address (`[::]:5448` in
+    /// hosted deployments), bound IPv6-only (`IPV6_V6ONLY` on). Member
+    /// networking is IPv6 only (R128): an IPv4 address, `0.0.0.0` included,
+    /// or an IPv4-mapped one is refused ([`AddressRefused`]).
     pub listen: SocketAddr,
-    /// Further listeners of the same wire, for a host where one socket
-    /// cannot serve both families: for example `listen: "0.0.0.0:5448"` and
-    /// `extra_listen: ["[::]:5448"]`. A `[::]:p` listener beside an IPv4
-    /// listener on the same port serves IPv6 only (`IPV6_V6ONLY` on).
-    #[serde(default)]
-    pub extra_listen: Vec<SocketAddr>,
     /// Total space for admitted request and reply bodies in MiB.
     #[serde(default = "default_in_flight_memory_mib")]
     pub in_flight_memory_mib: u64,
     /// Prometheus text at `/metrics` over plain HTTP. Omit to disable.
-    /// A non-loopback address requires `metrics_bearer_token_file`.
+    /// An IPv6 address (`[::1]:9448` in hosted deployments), bound
+    /// IPv6-only; IPv4 is refused like `listen`'s. A non-loopback address
+    /// requires `metrics_bearer_token_file`.
     #[serde(default)]
     pub metrics_listen: Option<SocketAddr>,
     /// File containing the bearer token required by GET and HEAD scrapes.
@@ -92,10 +149,11 @@ pub struct HintConfig {
     pub bucket: Option<String>,
     /// A loopback keeper may publish to the cell's local register directory.
     pub directory: Option<PathBuf>,
-    /// Every hosted `host:port` the keeper is reachable at, a list (one
-    /// entry per family on a dual-stack host, e.g. `["10.0.1.17:5448",
-    /// "[fd00::17]:5448"]`); required with `bucket`. A file hint advertises
-    /// its actual loopback listeners and takes none.
+    /// Every IPv6 endpoint the keeper is reachable at, a list of 1 to 16
+    /// literal `[v6]:port` entries (e.g. `["[fd00::17]:5448"]`); required
+    /// with `bucket`. An IPv4 or IPv4-mapped address, a host name, the
+    /// unspecified address or port 0 is refused ([`AddressRefused`]; R128).
+    /// A file hint advertises its `::1` listener and takes none.
     #[serde(default)]
     pub advertise: Vec<String>,
     /// How long a hint stays live; it is republished every third of it.
@@ -128,53 +186,54 @@ fn default_capacity() -> usize {
 }
 
 impl Config {
+    /// Reads and [validates](Self::validate) a configuration.
     pub fn read(path: &Path) -> io::Result<Self> {
-        serde_json::from_slice(&std::fs::read(path)?).map_err(display_error)
+        let config: Self = serde_json::from_slice(&std::fs::read(path)?).map_err(display_error)?;
+        config.validate()?;
+        Ok(config)
     }
 
-    /// Binds the segment wire's listeners: `listen`, then each of
-    /// `extra_listen` ([`bind_listener`]). An unspecified IPv6 listener is
-    /// dual-stack unless an IPv4 listener takes its port. Call within the
-    /// Tokio runtime.
-    pub fn bind(&self) -> io::Result<Vec<TcpListener>> {
-        let all: Vec<SocketAddr> = std::iter::once(self.listen)
-            .chain(self.extra_listen.iter().copied())
-            .collect();
-        all.iter()
-            .map(|address| {
-                let ipv4_beside = all
-                    .iter()
-                    .any(|other| other.is_ipv4() && other.port() == address.port());
-                bind_listener(*address, !ipv4_beside)
+    /// Refuses every member address that is not IPv6 (R128): `listen`,
+    /// `metrics_listen` and each of `hints.advertise` (which must also be
+    /// literal, dialable endpoints). The error is `InvalidInput` with an
+    /// [`AddressRefused`] inside.
+    pub fn validate(&self) -> io::Result<()> {
+        listen_address("listen", self.listen)?;
+        if let Some(metrics) = self.metrics_listen {
+            listen_address("metrics_listen", metrics)?;
+        }
+        if let Some(hints) = &self.hints {
+            hints.advertised()?;
+        }
+        Ok(())
+    }
+
+    /// Binds the segment wire's listener at `listen`, IPv6-only
+    /// (`IPV6_V6ONLY` on); an IPv4 or IPv4-mapped `listen` is refused
+    /// ([`AddressRefused`]). Call within the Tokio runtime.
+    pub fn bind(&self) -> io::Result<TcpListener> {
+        bind_ipv6_only(listen_address("listen", self.listen)?)
+    }
+}
+
+impl HintConfig {
+    /// `advertise` as canonical IPv6 endpoint text, each entry checked by
+    /// `logkeeper_proto::member_endpoint` (R128).
+    pub(crate) fn advertised(&self) -> io::Result<Vec<String>> {
+        self.advertise
+            .iter()
+            .map(|entry| {
+                member_endpoint(entry)
+                    .map(|endpoint| endpoint.to_string())
+                    .map_err(|reason| AddressRefused::error("hints.advertise", entry, reason))
             })
             .collect()
     }
 }
 
-/// Binds one listener at `address`. With `dual_stack`, the unspecified IPv6
-/// address binds a dual-stack socket: `IPV6_V6ONLY` is turned off, so IPv4
-/// peers arrive as IPv4-mapped addresses on the same socket. Without it, or
-/// at any other address, the socket serves its own family only. Like
-/// `TcpListener::bind`, a Unix socket reuses the address.
-fn bind_listener(address: SocketAddr, dual_stack: bool) -> io::Result<TcpListener> {
-    let socket = match address {
-        SocketAddr::V4(_) => TcpSocket::new_v4()?,
-        SocketAddr::V6(v6) => {
-            let socket = TcpSocket::new_v6()?;
-            socket2::SockRef::from(&socket)
-                .set_only_v6(!(dual_stack && v6.ip().is_unspecified()))?;
-            socket
-        }
-    };
-    #[cfg(unix)]
-    socket.set_reuseaddr(true)?;
-    socket.bind(address)?;
-    socket.listen(1024)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv6Addr;
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -183,105 +242,99 @@ mod tests {
 
     use super::*;
 
-    /// One byte over `listener` from a client at `to`: the connection
-    /// arrives on this socket.
-    async fn reaches(listener: &TcpListener, to: SocketAddr) -> bool {
-        let Ok(mut client) = TcpStream::connect(to).await else {
-            return false;
-        };
+    /// A minimal configuration with `fields` set on top.
+    fn config(fields: serde_json::Value) -> Config {
+        let mut json = serde_json::json!({
+            "keeper": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+            "listen": "[::1]:0",
+            "data": "/data",
+            "zone": "z",
+            "certificate": "/c",
+            "private_key": "/k",
+            "ca": "/ca",
+            "quiet_ms": 100,
+        });
+        for (key, value) in fields.as_object().unwrap() {
+            json[key] = value.clone();
+        }
+        serde_json::from_value(json).unwrap()
+    }
+
+    /// The [`AddressRefused`] inside a refusal.
+    fn refused(error: &io::Error) -> &AddressRefused {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<AddressRefused>())
+            .expect("an AddressRefused")
+    }
+
+    /// R128: an IPv4 `listen`, `0.0.0.0` included, or an IPv4-mapped one is
+    /// refused at validation and at bind with the typed error.
+    #[tokio::test]
+    async fn an_ipv4_listen_is_refused() {
+        for (listen, reason) in [
+            ("0.0.0.0:5448", MemberAddressError::Ipv4),
+            ("127.0.0.1:0", MemberAddressError::Ipv4),
+            ("[::ffff:127.0.0.1]:0", MemberAddressError::Ipv4Mapped),
+        ] {
+            let config = config(serde_json::json!({ "listen": listen }));
+            for error in [config.validate().unwrap_err(), config.bind().unwrap_err()] {
+                assert_eq!(
+                    refused(&error),
+                    &AddressRefused {
+                        field: "listen",
+                        address: listen.to_owned(),
+                        reason,
+                    }
+                );
+            }
+        }
+    }
+
+    /// An IPv6 `listen` binds one IPv6-only socket (`IPV6_V6ONLY` on) that
+    /// serves `::1`; `[::]` binds IPv6-only too.
+    #[tokio::test]
+    async fn an_ipv6_listen_binds_ipv6_only() {
+        let listener = config(serde_json::json!({})).bind().unwrap();
+        assert!(socket2::SockRef::from(&listener).only_v6().unwrap());
+        let address = listener.local_addr().unwrap();
+        assert_eq!(address.ip(), Ipv6Addr::LOCALHOST);
+        let mut client = TcpStream::connect(address).await.unwrap();
         client.write_all(b"x").await.unwrap();
         let (mut accepted, _) = listener.accept().await.unwrap();
         let mut byte = [0];
         accepted.read_exact(&mut byte).await.unwrap();
-        byte == *b"x"
+        assert_eq!(byte, *b"x");
+
+        let any = config(serde_json::json!({ "listen": "[::]:0" }))
+            .bind()
+            .unwrap();
+        assert!(socket2::SockRef::from(&any).only_v6().unwrap());
     }
 
-    /// `[::]:0` binds one socket serving `127.0.0.1` and `::1` alike. A
-    /// host without IPv6 skips.
-    #[tokio::test]
-    async fn an_unspecified_ipv6_listen_serves_both_families() {
-        let listener = match bind_listener(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), true) {
-            Ok(listener) => listener,
-            Err(error) => {
-                eprintln!("skipped: this host cannot bind [::]: {error}");
-                return;
-            }
-        };
-        assert!(!socket2::SockRef::from(&listener).only_v6().unwrap());
-        let port = listener.local_addr().unwrap().port();
-        assert!(reaches(&listener, SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await);
-        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.is_ok() {
-            assert!(reaches(&listener, SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await);
-        } else {
-            eprintln!("skipped the ::1 half: this host has no IPv6 loopback");
-        }
-    }
-
-    /// `0.0.0.0` and `127.0.0.1` listeners keep serving IPv4 only, and
-    /// `extra_listen` adds listeners after `listen`.
-    #[tokio::test]
-    async fn ipv4_and_extra_listeners_bind_as_configured() {
-        let listener = bind_listener(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(listener.local_addr().unwrap().is_ipv4());
-        assert!(reaches(&listener, SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await);
-
-        let config: Config = serde_json::from_value(serde_json::json!({
-            "keeper": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
-            "listen": "127.0.0.1:0",
-            "extra_listen": ["127.0.0.1:0"],
-            "data": "/data",
-            "zone": "z",
-            "certificate": "/c",
-            "private_key": "/k",
-            "ca": "/ca",
-            "quiet_ms": 100,
-        }))
-        .unwrap();
-        let listeners = config.bind().unwrap();
-        assert_eq!(listeners.len(), 2);
-        for listener in &listeners {
-            let address = listener.local_addr().unwrap();
-            assert_eq!(address.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
-            assert!(reaches(listener, address).await);
-        }
-    }
-
-    /// Where one socket cannot serve both families: `0.0.0.0:p` and an
-    /// extra `[::]:p` bind side by side, the IPv6 one serving `::1` and the
-    /// IPv4 one `127.0.0.1`. A host without IPv6 skips.
-    #[tokio::test]
-    async fn an_extra_ipv6_listener_binds_beside_an_ipv4_one_on_its_port() {
-        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.is_err() {
-            eprintln!("skipped: this host has no IPv6 loopback");
-            return;
-        }
-        let port = {
-            let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            probe.local_addr().unwrap().port()
-        };
-        let config: Config = serde_json::from_value(serde_json::json!({
-            "keeper": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
-            "listen": format!("0.0.0.0:{port}"),
-            "extra_listen": [format!("[::]:{port}")],
-            "data": "/data",
-            "zone": "z",
-            "certificate": "/c",
-            "private_key": "/k",
-            "ca": "/ca",
-            "quiet_ms": 100,
-        }))
-        .unwrap();
-        let listeners = config.bind().unwrap();
-        assert!(socket2::SockRef::from(&listeners[1]).only_v6().unwrap());
-        assert!(reaches(&listeners[0], SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await);
-        assert!(reaches(&listeners[1], SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await);
-    }
-
-    /// `hints.advertise` is a list, one entry per address; a single string
-    /// is refused.
+    /// `metrics_listen` is IPv6 like `listen`.
     #[test]
-    fn advertise_is_a_list_of_addresses() {
+    fn an_ipv4_metrics_listen_is_refused() {
+        assert!(
+            config(serde_json::json!({ "metrics_listen": "[::1]:9448" }))
+                .validate()
+                .is_ok()
+        );
+        for metrics in ["127.0.0.1:9448", "0.0.0.0:9448"] {
+            let error = config(serde_json::json!({ "metrics_listen": metrics }))
+                .validate()
+                .unwrap_err();
+            assert_eq!(refused(&error).field, "metrics_listen");
+            assert_eq!(refused(&error).reason, MemberAddressError::Ipv4);
+        }
+    }
+
+    /// `hints.advertise` is a list of IPv6 endpoints, kept as canonical
+    /// text; a single string is refused at parsing, and an IPv4,
+    /// IPv4-mapped, host-name or unspecified entry fails validation.
+    #[test]
+    fn advertise_is_a_list_of_ipv6_endpoints() {
         let hints = |advertise: serde_json::Value| {
             serde_json::from_value::<HintConfig>(serde_json::json!({
                 "cell": "c",
@@ -289,8 +342,31 @@ mod tests {
                 "advertise": advertise,
             }))
         };
-        let both = hints(serde_json::json!(["10.0.1.17:5448", "[fd00::17]:5448"])).unwrap();
-        assert_eq!(both.advertise, ["10.0.1.17:5448", "[fd00::17]:5448"]);
-        assert!(hints(serde_json::json!("10.0.1.17:5448")).is_err());
+        let two = hints(serde_json::json!(["[fd00::17]:5448", "[FD00::18]:5448"])).unwrap();
+        assert_eq!(
+            two.advertised().unwrap(),
+            ["[fd00::17]:5448", "[fd00::18]:5448"]
+        );
+        assert!(hints(serde_json::json!("[fd00::17]:5448")).is_err());
+        for (entry, reason) in [
+            ("10.0.1.17:5448", MemberAddressError::Ipv4),
+            ("[::ffff:10.0.1.17]:5448", MemberAddressError::Ipv4Mapped),
+            ("keeper-a:5448", MemberAddressError::NotLiteral),
+            ("[::]:5448", MemberAddressError::NotEndpoint),
+        ] {
+            let error = config(serde_json::json!({
+                "hints": { "cell": "c", "bucket": "s3://b", "advertise": ["[fd00::17]:5448", entry] },
+            }))
+            .validate()
+            .unwrap_err();
+            assert_eq!(
+                refused(&error),
+                &AddressRefused {
+                    field: "hints.advertise",
+                    address: entry.to_owned(),
+                    reason,
+                }
+            );
+        }
     }
 }

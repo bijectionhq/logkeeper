@@ -28,7 +28,7 @@ logkeeper-net = { path = "../net", features = ["s3", "default-https", "tls"] }
 logkeeper-proto = { path = "../proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# `IPV6_V6ONLY` off for a dual-stack `[::]` listener (Tokio's socket has no
+# `IPV6_V6ONLY` on for the IPv6-only listeners (R128; Tokio's socket has no
 # setter); already in the graph through Tokio.
 socket2 = "0.6"
 subtle = "2"

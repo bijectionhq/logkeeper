@@ -33,11 +33,13 @@
 //! again, reaching the keeper's renewal.
 //!
 //! Clients reach keepers through a [`Discovery`] (`<uuid>.<domain>:5448` in
-//! DNS deployments), which gives every address a keeper serves at, IPv4 and
-//! IPv6 alike; a node dials its preferred [`Family`] first and falls back to
-//! the other. Whichever address answers, the client checks that the
-//! answering certificate names the keeper it asked for in the `keepers`
-//! pool: identity is the URI SANs, never an address.
+//! DNS deployments, AAAA only), which gives every IPv6 address a keeper
+//! serves at. Member networking is IPv6 only (R128): the dialer refuses an
+//! IPv4 or IPv4-mapped address (`logkeeper_proto::member_address`,
+//! [`crate::TransportError::NotMember`]) and tries the others in order.
+//! Whichever address answers, the client checks that the answering
+//! certificate names the keeper it asked for in the `keepers` pool:
+//! identity is the URI SANs, never an address.
 
 mod budget;
 mod client;
@@ -56,7 +58,7 @@ mod verify;
 
 pub use budget::TransportBudget;
 pub use client::connect;
-pub use discovery::{Discovery, Family, KEEPER_PORT, StaticDiscovery};
+pub use discovery::{Discovery, KEEPER_PORT, StaticDiscovery};
 pub use identity::ReloadingIdentity;
 pub use serve::{KeeperAcceptor, serve_connection};
 pub use verify::CaIdentityVerifier;

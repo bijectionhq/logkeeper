@@ -26,6 +26,11 @@ data "aws_subnet" "keeper" {
   id       = each.value
 }
 
+data "aws_ec2_managed_prefix_list" "trusted" {
+  for_each = var.trusted_prefix_list_ids
+  id       = each.key
+}
+
 locals {
   zones        = { for id, subnet in data.aws_subnet.keeper : subnet.availability_zone => id }
   port         = 5448
@@ -60,14 +65,19 @@ resource "aws_security_group" "keeper" {
       error_message = "Supply one subnet per availability zone."
     }
     precondition {
-      # Keepers are dual-stack (R109): each takes an IPv6 address from its
-      # subnet and advertises it beside its private IPv4 address.
+      # Member networking is IPv6 only (R128): each keeper takes an IPv6
+      # address from its subnet and advertises only that. A subnet's IPv4
+      # block is the member's local NAT/NAT64 block, which may overlap other
+      # members' and is never advertised, so it is not checked.
       condition     = alltrue([for subnet in data.aws_subnet.keeper : subnet.ipv6_cidr_block != null && subnet.ipv6_cidr_block != ""])
-      error_message = "Every keeper subnet must be dual-stack (have an IPv6 CIDR block)."
+      error_message = "Every keeper subnet must have an IPv6 CIDR block."
     }
   }
 }
 
+# Ingress on the segment wire (5448) is IPv6 only (R128); there is no IPv4
+# ingress rule. Security-group references admit same-VPC nodes whatever the
+# family; the keeper itself listens and admits IPv6 only.
 resource "aws_vpc_security_group_ingress_rule" "client" {
   for_each                     = var.client_security_group_ids
   security_group_id            = aws_security_group.keeper.id
@@ -77,7 +87,38 @@ resource "aws_vpc_security_group_ingress_rule" "client" {
   to_port                      = local.port
 }
 
-# S3 (registers bucket hints), ACM PCA, ECR and SSM over HTTPS (or their VPC endpoints).
+# Trusted IPv6 managed prefix lists (gateway aggregates, Home), one rule each.
+resource "aws_vpc_security_group_ingress_rule" "trusted_prefix_list" {
+  for_each          = var.trusted_prefix_list_ids
+  security_group_id = aws_security_group.keeper.id
+  prefix_list_id    = each.key
+  ip_protocol       = "tcp"
+  from_port         = local.port
+  to_port           = local.port
+
+  lifecycle {
+    precondition {
+      condition     = data.aws_ec2_managed_prefix_list.trusted[each.key].address_family == "IPv6"
+      error_message = "Every trusted prefix list must be an IPv6 prefix list (R128)."
+    }
+  }
+}
+
+# Peer IPv6 CIDRs, one rule each.
+resource "aws_vpc_security_group_ingress_rule" "peer_ipv6" {
+  for_each          = var.peer_ipv6_cidrs
+  security_group_id = aws_security_group.keeper.id
+  cidr_ipv6         = each.key
+  ip_protocol       = "tcp"
+  from_port         = local.port
+  to_port           = local.port
+}
+
+# S3 (registers bucket hints), ACM PCA, ECR and SSM over HTTPS (or their VPC
+# endpoints). AWS service endpoints only, never member traffic: this IPv4
+# rule reaches IPv4-only AWS endpoints through the member's local NAT/NAT64
+# IPv4 block (RECONCILED-63 item 5), and is outside R128's IPv6-only member
+# networking. Member traffic (5448) is IPv6 only.
 resource "aws_vpc_security_group_egress_rule" "https" {
   security_group_id = aws_security_group.keeper.id
   cidr_ipv4         = "0.0.0.0/0"
@@ -86,6 +127,7 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   to_port           = 443
 }
 
+# AWS service endpoints over IPv6 (dual-stack endpoints).
 resource "aws_vpc_security_group_egress_rule" "https_ipv6" {
   security_group_id = aws_security_group.keeper.id
   cidr_ipv6         = "::/0"
@@ -97,7 +139,7 @@ resource "aws_vpc_security_group_egress_rule" "https_ipv6" {
 locals {
   # Common to every keeper of the pool, the input of keeper.sh's
   # `render_config` (deploy/tests/keeper-deployment.json is an example). The
-  # keeper's UUID, zone and address come from its own disk and instance
+  # keeper's UUID, zone and IPv6 address come from its own disk and instance
   # metadata.
   registers_arn = "arn:${local.partition}:s3:::${var.registers_bucket_name}"
 
@@ -107,9 +149,10 @@ locals {
     image               = local.keeper_image
     pki                 = local.keeper_pki
     port                = local.port
-    # One dual-stack socket (IPV6_V6ONLY off) serves IPv4 and IPv6.
+    # IPv6 only (R128): one IPv6-only socket (IPV6_V6ONLY on); metrics on
+    # IPv6 loopback.
     listen              = "[::]:${local.port}"
-    metrics_listen      = "127.0.0.1:${local.metrics_port}"
+    metrics_listen      = "[::1]:${local.metrics_port}"
     cell                = var.cell
     pool                = local.keeper_pool
     registers_bucket    = var.registers_bucket_name
@@ -131,8 +174,8 @@ resource "aws_launch_template" "keeper" {
   instance_initiated_shutdown_behavior = "terminate"
   update_default_version               = true
 
-  # Dual-stack (R109): the keeper's interface takes one IPv6 address from its
-  # subnet; keeper.sh advertises it beside the private IPv4 address.
+  # IPv6 only (R128): the keeper's interface takes one IPv6 address from its
+  # subnet; keeper.sh advertises only that address.
   network_interfaces {
     device_index       = 0
     security_groups    = [aws_security_group.keeper.id]

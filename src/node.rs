@@ -3,7 +3,6 @@
 use std::{collections::HashMap, io, num::NonZeroUsize, sync::Arc};
 
 use logkeeper_contract::{BoxFuture, CellId, KeeperId, NodeId, Zone};
-use logkeeper_net::Family;
 use logkeeper_proto::KeeperHint;
 use parking_lot::Mutex;
 
@@ -22,22 +21,18 @@ fn now_ms() -> u64 {
 
 /// A live hint wins over the immutable seed. An unknown address falls back
 /// to the configured zones' member lookup and shares its expiry cache.
-/// `locate` gives every address of a keeper (a dual-stack keeper's IPv4 and
-/// IPv6 ones); the transport dials the `prefer` family first.
+/// `locate` gives every IPv6 endpoint of a keeper, tried in order; the
+/// transport never dials an IPv4 address (R128).
 pub struct HintDiscovery {
     addresses: HashMap<KeeperId, Vec<String>>,
     lookup: MemberLookup,
-    prefer: Family,
 }
 
 impl HintDiscovery {
-    /// `seed`: fixed addresses, a keeper listed once per address. `prefer`:
-    /// the node's configured family, by default the family of its own
-    /// address if it has one, else IPv4 ([`Family::preferred_by`]).
+    /// `seed`: fixed addresses, a keeper listed once per address.
     pub fn new(
         seed: impl IntoIterator<Item = (KeeperId, String)>,
         lookup: MemberLookup,
-        prefer: Family,
     ) -> Self {
         let mut addresses: HashMap<KeeperId, Vec<String>> = HashMap::new();
         for (keeper, address) in seed {
@@ -46,11 +41,7 @@ impl HintDiscovery {
                 known.push(address);
             }
         }
-        Self {
-            addresses,
-            lookup,
-            prefer,
-        }
+        Self { addresses, lookup }
     }
 
     /// Learn live address candidates. The hint that expires later wins.
@@ -81,10 +72,6 @@ impl logkeeper_net::Discovery for HintDiscovery {
             }
         })
     }
-
-    fn prefer(&self) -> Family {
-        self.prefer
-    }
 }
 
 /// One keeper directory can refresh the placement sets of all the pool logs
@@ -102,7 +89,6 @@ impl KeeperDirectory {
         zones: Vec<Zone>,
         buckets: NonZeroUsize,
         seed: impl IntoIterator<Item = (KeeperId, String)>,
-        prefer: Family,
     ) -> io::Result<Self> {
         if zones.is_empty() {
             return Err(invalid(
@@ -111,7 +97,7 @@ impl KeeperDirectory {
         }
         let lookup = MemberLookup::new(hints, cell, zones);
         Ok(Self {
-            discovery: Arc::new(HintDiscovery::new(seed, lookup, prefer)),
+            discovery: Arc::new(HintDiscovery::new(seed, lookup)),
             buckets,
             depths: Mutex::default(),
         })
@@ -192,15 +178,14 @@ mod tests {
                 Vec::new(),
                 NonZeroUsize::MIN,
                 [],
-                Family::Ipv4,
             )
             .is_err()
         );
     }
 
     /// `HintDiscovery::learn`: the addresses learned from a hint resolve
-    /// through `Discovery::locate` while the hint is live, all of them for a
-    /// dual-stack keeper, win over the seed's, keep the later-expiring hint,
+    /// through `Discovery::locate` while the hint is live, all of a keeper's
+    /// IPv6 endpoints, win over the seed's, keep the later-expiring hint,
     /// and stop resolving once its hint has expired.
     #[tokio::test]
     async fn learned_addresses_resolve_through_locate() {
@@ -220,10 +205,10 @@ mod tests {
             addresses.iter().map(|address| (*address).to_owned()).collect()
         };
         let far = u64::MAX / 2;
-        let seeded = |prefer| {
+        let seeded = || {
             HintDiscovery::new(
                 [
-                    (KeeperId(1), "seed:1".to_owned()),
+                    (KeeperId(1), "[fd00::1:1]:1".to_owned()),
                     (KeeperId(1), "[fd00::1]:1".to_owned()),
                 ],
                 MemberLookup::new(
@@ -231,46 +216,43 @@ mod tests {
                     CellId::new("c").unwrap(),
                     vec![Zone::new("a").unwrap()],
                 ),
-                prefer,
             )
         };
-        let discovery = seeded(Family::Ipv6);
-        assert_eq!(discovery.prefer(), Family::Ipv6);
+        let discovery = seeded();
         assert_eq!(
             discovery.locate(KeeperId(1)).await.unwrap(),
-            owned(&["seed:1", "[fd00::1]:1"])
+            owned(&["[fd00::1:1]:1", "[fd00::1]:1"])
         );
         let unknown = discovery.locate(KeeperId(2)).await.unwrap_err();
         assert_eq!(unknown.kind(), io::ErrorKind::NotFound);
 
         discovery.learn([
-            hint(1, &["learned:1"], far),
-            hint(2, &["[fd00::2]:2", "10.0.0.2:2"], far),
+            hint(1, &["[fd00::11]:1"], far),
+            hint(2, &["[fd00::22]:2", "[fd00::21]:2"], far),
         ]);
         assert_eq!(
             discovery.locate(KeeperId(1)).await.unwrap(),
-            owned(&["learned:1"])
+            owned(&["[fd00::11]:1"])
         );
         assert_eq!(
             discovery.locate(KeeperId(2)).await.unwrap(),
-            owned(&["10.0.0.2:2", "[fd00::2]:2"])
+            owned(&["[fd00::21]:2", "[fd00::22]:2"])
         );
 
         // An older hint (expiring earlier) does not replace a newer one.
-        discovery.learn([hint(2, &["old:2"], far - 1)]);
+        discovery.learn([hint(2, &["[fd00::20]:2"], far - 1)]);
         assert_eq!(
             discovery.locate(KeeperId(2)).await.unwrap(),
-            owned(&["10.0.0.2:2", "[fd00::2]:2"])
+            owned(&["[fd00::21]:2", "[fd00::22]:2"])
         );
 
         // An expired hint resolves nothing: keeper 3 is unknown, keeper 1
         // falls back to its seed.
-        let fresh = seeded(Family::Ipv4);
-        assert_eq!(fresh.prefer(), Family::Ipv4);
-        fresh.learn([hint(1, &["gone:1"], 1), hint(3, &["gone:3"], 1)]);
+        let fresh = seeded();
+        fresh.learn([hint(1, &["[fd00::10]:1"], 1), hint(3, &["[fd00::30]:3"], 1)]);
         assert_eq!(
             fresh.locate(KeeperId(1)).await.unwrap(),
-            owned(&["seed:1", "[fd00::1]:1"])
+            owned(&["[fd00::1:1]:1", "[fd00::1]:1"])
         );
         assert_eq!(
             fresh.locate(KeeperId(3)).await.unwrap_err().kind(),

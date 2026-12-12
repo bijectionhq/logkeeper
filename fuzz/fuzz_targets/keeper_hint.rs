@@ -1,4 +1,4 @@
-//! Round-trip keeper hint v6, including hints with omitted trailers.
+//! Round-trip keeper hint v9 (IPv6 endpoints only), including hints with omitted trailers.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

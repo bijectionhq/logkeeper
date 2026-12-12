@@ -387,11 +387,17 @@ mod tests {
             .collect()
     }
 
+    /// Keeper `k`'s IPv6 endpoint (member networking is IPv6 only).
+    fn address(k: u128) -> String {
+        let ip = std::net::Ipv6Addr::from((0xfd00_u128 << 112) | (k & ((1 << 112) - 1)));
+        std::net::SocketAddrV6::new(ip, 5448, 0, 0).to_string()
+    }
+
     fn hint(k: u128, zones: u128) -> KeeperHint {
         KeeperHint::of(
             KeeperId(k),
             Zone::new(format!("z{}", k % zones)).unwrap(),
-            [format!("h:{k}")],
+            [address(k)],
             HintState::Active,
             10_000,
             100,
@@ -535,7 +541,7 @@ mod tests {
         let store = std::sync::Arc::new(cell(3_000, 3).await);
         let lookup = MemberLookup::new(store.clone(), CellId::new("c").unwrap(), zones(3));
         let first = lookup.hint(KeeperId(1_234), 1).await.unwrap().unwrap();
-        assert_eq!(first.addresses, vec!["h:1234".to_owned()]);
+        assert_eq!(first.addresses, vec![address(1_234)]);
         let cold = store.reset().0;
         assert!(cold <= 3 * law::MEMBER_LOOKUP_READS as usize, "{cold} GETs");
         assert_eq!(lookup.hint(KeeperId(1_234), 1).await.unwrap(), Some(first));

@@ -27,7 +27,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     let hint = |keeper: KeeperId, zone: &Zone| KeeperHint {
         keeper,
         zone: zone.clone(),
-        addresses: vec!["h:1".to_owned()],
+        addresses: vec!["[::1]:1".to_owned()],
         formats: vec![logkeeper_contract::LOG_FORMAT],
         state: HintState::Active,
         expires_at_ms: 2_000,
@@ -107,7 +107,7 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
         let hint = KeeperHint::of(
             member.keeper,
             member.zone.clone(),
-            ["h:1"],
+            ["[::1]:1"],
             HintState::Active,
             2_000,
             100,
@@ -310,7 +310,7 @@ async fn a_draining_keeper_is_never_installed() {
             } else {
                 HintState::Active
             };
-            KeeperHint::of(m.keeper, m.zone, ["h:1"], state, 2_000, 100)
+            KeeperHint::of(m.keeper, m.zone, ["[::1]:1"], state, 2_000, 100)
         })
         .collect();
     log.set_keepers(keeper_set(&hints, 1_000));
@@ -361,7 +361,7 @@ async fn a_stale_active_summary_for_a_draining_keeper_retries_elsewhere() {
         .keepers
         .members()
         .into_iter()
-        .map(|m| KeeperHint::of(m.keeper, m.zone, ["h:1"], HintState::Active, 2_000, 100))
+        .map(|m| KeeperHint::of(m.keeper, m.zone, ["[::1]:1"], HintState::Active, 2_000, 100))
         .collect();
     let mut draining = HashSet::new();
     let mut zones = HashSet::new();

@@ -45,10 +45,12 @@ impl KeeperPort for TransportPort {
                 .await
                 .map_err(|error| match error {
                     TransportError::TimedOut => PortError::TimedOut,
-                    // A reply that does not decode is a `Protocol` error.
-                    TransportError::Unreachable | TransportError::Protocol(_) => {
-                        PortError::Unreachable
-                    }
+                    // A reply that does not decode is a `Protocol` error; a
+                    // keeper with no IPv6 member address (R128) is never
+                    // dialed.
+                    TransportError::Unreachable
+                    | TransportError::Protocol(_)
+                    | TransportError::NotMember(_) => PortError::Unreachable,
                 })
         })
     }

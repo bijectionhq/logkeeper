@@ -294,7 +294,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
         (OTHER, "c", "c"),
         (FOREIGN, "d", "foreign"),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
         discovery.push((id, listener.local_addr().unwrap().to_string()));
         let identity = issue(&issuer, &roots, id.0, cell_name, PoolId::KEEPERS, &[]);
         let acceptor = identity.acceptor().unwrap();
@@ -675,13 +675,12 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     std::fs::write(&cert_path, &cert1).unwrap();
     std::fs::write(&key_path, &key1).unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = CancellationToken::new();
     let cfg = Config {
         keeper: uuid::Uuid::from_u128(10),
         listen: addr,
-        extra_listen: Vec::new(),
         in_flight_memory_mib: 256,
         metrics_listen: None,
         metrics_bearer_token_file: None,
@@ -698,7 +697,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         advance_directory: None,
         identity_reload_ms: 20,
     };
-    let server = tokio::spawn(cfg.serve(vec![listener], stop.clone()));
+    let server = tokio::spawn(cfg.serve(listener, stop.clone()));
 
     let client_id = keeper(&issuer, &roots, 99, "p");
     let discovery = Arc::new(StaticDiscovery::new([(KeeperId(10), addr.to_string())]));
@@ -838,7 +837,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
     for (path, body) in paths.iter().zip([&cert, &key, &ca_pem_str]) {
         std::fs::write(path, body).unwrap();
     }
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = CancellationToken::new();
     let [certificate, private_key, ca_path] = paths;
@@ -846,7 +845,6 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
         Config {
             keeper: uuid::Uuid::from_u128(10),
             listen: addr,
-            extra_listen: Vec::new(),
             in_flight_memory_mib: 256,
             metrics_listen: None,
             metrics_bearer_token_file: None,
@@ -863,7 +861,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
             advance_directory: None,
             identity_reload_ms: 1000,
         }
-        .serve(vec![listener], stop.clone()),
+        .serve(listener, stop.clone()),
     );
     let port = |identity: &NodeIdentity| {
         TransportPort::new(connect(
@@ -990,22 +988,19 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
     server.await.unwrap().unwrap();
 }
 
-/// A keeper listening on `[::]` is one dual-stack socket: a node reaches it
-/// over `127.0.0.1` and over `::1`, either preference, and the TLS identity
-/// check is the same over both families: the answering certificate's URN
-/// SANs, never an IP. A host without IPv6 skips.
+/// R128: a keeper listening on `[::]` is one IPv6-only socket. A node
+/// reaches it over `::1`, and the TLS identity check is the answering
+/// certificate's URN SANs, never an IP. Nothing reaches it over IPv4: the
+/// socket does not accept `127.0.0.1`, and the dialer refuses an IPv4
+/// address with the typed `NotMember` error before dialing.
 #[tokio::test]
-async fn a_dual_stack_keeper_answers_as_itself_over_ipv4_and_ipv6() {
+async fn an_ipv6_keeper_answers_as_itself_and_never_over_ipv4() {
     use logkeeper_contract::{
         DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId, Predecessor,
         SegmentGenesis,
     };
-    use logkeeper_net::Family;
+    use logkeeper_proto::MemberAddressError;
 
-    if TcpListener::bind("[::1]:0").await.is_err() {
-        eprintln!("skipped: this host has no IPv6 loopback");
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let (issuer, ca_pem_str, roots) = ca_pem();
     let (cert, key) = cert_pem(&issuer, 10, PoolId::KEEPERS);
@@ -1017,7 +1012,6 @@ async fn a_dual_stack_keeper_answers_as_itself_over_ipv4_and_ipv6() {
     let config = Config {
         keeper: uuid::Uuid::from_u128(10),
         listen: "[::]:0".parse().unwrap(),
-        extra_listen: Vec::new(),
         in_flight_memory_mib: 256,
         metrics_listen: None,
         metrics_bearer_token_file: None,
@@ -1034,26 +1028,20 @@ async fn a_dual_stack_keeper_answers_as_itself_over_ipv4_and_ipv6() {
         advance_directory: None,
         identity_reload_ms: 1000,
     };
-    let listeners = config.bind().unwrap();
-    assert_eq!(listeners.len(), 1);
-    let port = listeners[0].local_addr().unwrap().port();
+    let listener = config.bind().unwrap();
+    let port = listener.local_addr().unwrap().port();
     let stop = CancellationToken::new();
-    let server = tokio::spawn(config.serve(listeners, stop.clone()));
+    let server = tokio::spawn(config.serve(listener, stop.clone()));
 
-    let v4 = format!("127.0.0.1:{port}");
     let v6 = format!("[::1]:{port}");
     let writer = issue(&issuer, &roots, 20, "c", "p", &[]);
-    let dial = |keeper: u128, addresses: &[&String], prefer: Family| {
+    let dial = |keeper: u128, address: &str| {
         TransportPort::new(connect(
             writer.clone(),
-            Arc::new(
-                StaticDiscovery::new(
-                    addresses
-                        .iter()
-                        .map(|address| (KeeperId(keeper), (*address).clone())),
-                )
-                .preferring(prefer),
-            ),
+            Arc::new(StaticDiscovery::new([(
+                KeeperId(keeper),
+                address.to_owned(),
+            )])),
         ))
     };
     let k10 = ContractKeeperId(10);
@@ -1082,41 +1070,104 @@ async fn a_dual_stack_keeper_answers_as_itself_over_ipv4_and_ipv6() {
     };
     let segment = genesis.id();
 
-    // Created over IPv6, then read over IPv4: one keeper, one socket.
     assert_eq!(
-        dial(10, &[&v6], Family::Ipv6)
+        dial(10, &v6)
             .call(k10, SegRequest::Genesis { genesis })
             .await,
         Ok(SegReply::Created)
     );
     assert!(matches!(
-        dial(10, &[&v4], Family::Ipv4)
-            .call(k10, SegRequest::Query { segment })
-            .await,
+        dial(10, &v6).call(k10, SegRequest::Query { segment }).await,
         Ok(SegReply::State(_))
     ));
-    // Both addresses advertised, either preference.
-    for prefer in [Family::Ipv4, Family::Ipv6] {
-        assert!(matches!(
-            dial(10, &[&v4, &v6], prefer)
+    // A node that dialed keeper 11 at keeper 10's address refuses the
+    // answer: identity is the certificate's node SAN.
+    assert!(
+        dial(11, &v6)
+            .call(ContractKeeperId(11), SegRequest::Query { segment })
+            .await
+            .is_err()
+    );
+    // `IPV6_V6ONLY`: the socket takes no IPv4 connection.
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    // The dialer refuses IPv4 and IPv4-mapped addresses before dialing.
+    for (address, reason) in [
+        (format!("127.0.0.1:{port}"), MemberAddressError::Ipv4),
+        (
+            format!("[::ffff:127.0.0.1]:{port}"),
+            MemberAddressError::Ipv4Mapped,
+        ),
+    ] {
+        assert_eq!(
+            dial(10, &address)
                 .call(k10, SegRequest::Query { segment })
                 .await,
-            Ok(SegReply::State(_))
-        ));
-    }
-    // Over either family, a node that dialed keeper 11 at keeper 10's
-    // address refuses the answer: identity is the certificate's node SAN.
-    for (address, prefer) in [(&v6, Family::Ipv6), (&v4, Family::Ipv4)] {
-        assert!(
-            dial(11, &[address], prefer)
-                .call(ContractKeeperId(11), SegRequest::Query { segment })
-                .await
-                .is_err()
+            Err(TransportError::NotMember(reason))
         );
     }
 
     stop.cancel();
     server.await.unwrap().unwrap();
+}
+
+/// R128: the accept loop admits IPv6 peers only; an IPv4-mapped peer (an
+/// IPv4 client on an IPv6 socket) or an IPv4 one is closed before TLS with
+/// its typed reason.
+#[test]
+fn the_accept_loop_refuses_ipv4_mapped_and_ipv4_peers() {
+    use logkeeper_proto::MemberAddressError;
+
+    assert_eq!(
+        super::admit_peer("[::ffff:10.0.1.17]:40000".parse().unwrap()),
+        Err(MemberAddressError::Ipv4Mapped)
+    );
+    assert_eq!(
+        super::admit_peer("10.0.1.17:40000".parse().unwrap()),
+        Err(MemberAddressError::Ipv4)
+    );
+    assert_eq!(
+        super::admit_peer("[fd00::17]:40000".parse().unwrap()),
+        Ok(())
+    );
+    assert_eq!(super::admit_peer("[::1]:40000".parse().unwrap()), Ok(()));
+}
+
+/// R128: a keeper handed an IPv4 listener refuses to serve, with the typed
+/// `AddressRefused` error.
+#[tokio::test]
+async fn a_keeper_refuses_to_serve_an_ipv4_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let error = Config {
+        keeper: uuid::Uuid::from_u128(10),
+        listen: addr,
+        in_flight_memory_mib: 256,
+        metrics_listen: None,
+        metrics_bearer_token_file: None,
+        data: dir.path().join("data"),
+        zone: Zone::new("z1").unwrap(),
+        certificate: dir.path().join("keeper.pem"),
+        private_key: dir.path().join("keeper.key"),
+        ca: dir.path().join("ca.pem"),
+        quiet_ms: 100,
+        capacity: 128,
+        draining: false,
+        segment_expiry_secs: 3600,
+        hints: None,
+        advance_directory: None,
+        identity_reload_ms: 1000,
+    }
+    .serve(listener, CancellationToken::new())
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    let refused = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::AddressRefused>())
+        .unwrap();
+    assert_eq!(refused.field, "listen");
+    assert_eq!(refused.reason, logkeeper_proto::MemberAddressError::Ipv4);
 }
 
 #[tokio::test]
@@ -1148,12 +1199,11 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
         std::fs::write(path, body).unwrap();
     }
     let [certificate, private_key, ca_path] = paths;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let refused = Config {
         keeper: uuid::Uuid::from_u128(10),
         listen: addr,
-        extra_listen: Vec::new(),
         in_flight_memory_mib: 256,
         metrics_listen: None,
         metrics_bearer_token_file: None,
@@ -1170,7 +1220,7 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
         advance_directory: None,
         identity_reload_ms: 1000,
     }
-    .serve(vec![listener], CancellationToken::new())
+    .serve(listener, CancellationToken::new())
     .await;
     assert!(refused.is_err());
     // That a client refuses such a server: `logkeeper_net::transport`'s tests.

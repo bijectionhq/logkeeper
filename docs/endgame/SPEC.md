@@ -297,11 +297,15 @@ anything beyond the writer and in-scope requests below.
 ### 2.3 Liveness Hints
 
 Keepers optionally publish a `KeeperHint` in the registers bucket every
-third of its TTL. A hint carries every address the keeper serves at (a
-dual-stack keeper lists its IPv4 and IPv6 addresses). Within one connection
-deadline, a node starts with its preferred available family, then staggers
-attempts across both families. The first connection that authenticates as
-the requested keeper and establishes the wire session wins. A zone's buckets
+third of its TTL. Member networking is IPv6 only (R128): a hint carries
+every IPv6 endpoint the keeper serves at, each a literal `[v6]:port`, and
+never an IPv4 or IPv4-mapped address (each member reuses one local IPv4
+block for NAT/NAT64 and IPv4-only AWS endpoints, so member IPv4 is never
+advertised or admitted). Within one connection deadline, a node tries the
+addresses in order, staggering attempts; it never dials an IPv4 address, and
+a keeper closes an IPv4 or IPv4-mapped peer before TLS. The first connection
+that authenticates as the requested keeper and establishes the wire session
+wins. A zone's buckets
 form a binary trie over the keeper hash.
 A bucket is named by its bit prefix `hint/<cell>/<zone>/b<p>/`. Its
 `_members` summary is either a leaf of at most `MAX_BUCKET_MEMBERS` hints
@@ -838,7 +842,7 @@ membership. Retained directory state authorizes closed-range service
 through its retention and grace rules.
 
 A keeper signs one cell advertisement for its placement addresses (every
-address it serves at, IPv4 and IPv6) and liveness; forwarding dials the
+IPv6 endpoint it serves at) and liveness; forwarding dials the
 addresses it signed and nothing else.
 An admission in a pool binds its source incarnation to that keeper session and
 durable store generation. Numbering requires the admission in the current

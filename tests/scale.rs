@@ -52,6 +52,12 @@ fn cell_id() -> CellId {
     CellId::new("cell").unwrap()
 }
 
+/// Keeper `k`'s IPv6 endpoint in hints (member networking is IPv6 only).
+fn hint_address(k: u128) -> String {
+    let ip = std::net::Ipv6Addr::from((0xfd00_u128 << 112) | (k & ((1 << 112) - 1)));
+    std::net::SocketAddrV6::new(ip, 5448, 0, 0).to_string()
+}
+
 fn pool() -> PoolId {
     PoolId::new("pool").unwrap()
 }
@@ -93,7 +99,7 @@ impl Cell {
             let hint = KeeperHint::of(
                 member.keeper,
                 member.zone.clone(),
-                [format!("{:032x}", member.keeper.0)],
+                [hint_address(member.keeper.0)],
                 HintState::Active,
                 u64::MAX / 2,
                 1_000,
@@ -627,7 +633,6 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     let b_log = node_b(Arc::new(HintDiscovery::new(
         seed(),
         MemberLookup::new(hints, cell_id(), zones.clone()),
-        logkeeper_net::Family::Ipv4,
     )));
     // Fence contacts every member and resolves their addresses.
     b_log.fence(&segment).await.expect("B fences A's segment");
@@ -691,7 +696,7 @@ async fn hint_cell(keepers: u128) -> Arc<CountingRegisters> {
         let hint = KeeperHint::of(
             KeeperId(k),
             Zone::new(format!("z{}", k % ZONES)).unwrap(),
-            [format!("{k:032x}")],
+            [hint_address(k)],
             HintState::Active,
             u64::MAX / 2,
             1_000,
@@ -835,7 +840,7 @@ async fn a_split_seen_mid_refresh_is_followed() {
         KeeperHint::of(
             KeeperId(k),
             Zone::new(format!("z{}", k % ZONES)).unwrap(),
-            [format!("{k:032x}")],
+            [hint_address(k)],
             HintState::Active,
             u64::MAX / 2,
             1_000,
@@ -952,7 +957,6 @@ async fn a_directory_built_with_its_constructor_refreshes_and_places() {
         zones.clone(),
         NonZeroUsize::new(1).unwrap(),
         [],
-        logkeeper_net::Family::Ipv4,
     )
     .unwrap();
     let discovery = directory.discovery().clone();

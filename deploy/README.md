@@ -69,6 +69,8 @@ module "keepers" {
   private_subnet_ids        = var.keeper_subnets      # one per AZ, at least three
   keepers_per_zone          = 2
   client_security_group_ids = [var.node_sg]
+  trusted_prefix_list_ids   = [var.cell_ipv6_prefix_list] # optional, IPv6 only
+  peer_ipv6_cidrs           = []                          # optional, IPv6 only
   ami_id                    = var.al2023_ami
   image_repository_name     = "logkeeper"
   image_digest              = var.keeper_digest
@@ -83,6 +85,19 @@ module "keepers" {
   registers_bucket_name = module.cell.registers.bucket_name
 }
 ```
+
+Member networking is IPv6 only (R128). Every keeper subnet needs an IPv6
+CIDR block; each keeper's interface takes one IPv6 address, binds `[::]:5448`
+IPv6-only and advertises only that address. A subnet's IPv4 block is the
+member's local NAT/NAT64 block, the same in every member, and is never
+advertised or admitted, so the module does not check it. Ingress on 5448
+comes from `client_security_group_ids` (same-VPC nodes),
+`trusted_prefix_list_ids` (IPv6 managed prefix lists, one rule each; an
+IPv4 list is refused) and `peer_ipv6_cidrs` (IPv6 CIDR blocks, one rule
+each); there is no IPv4 ingress rule and the module adds no routes. HTTPS
+egress allows `::/0` and `0.0.0.0/0`; the IPv4 rule carries only AWS
+service-endpoint traffic through the local NAT/NAT64 block, never member
+traffic.
 
 What the module creates:
 
@@ -133,12 +148,12 @@ unknown fields:
 | Field | Value |
 | --- | --- |
 | `keeper` | The UUID minted at first boot, also in the certificate |
-| `listen`, `metrics_listen` | `[::]:5448` (one dual-stack socket), `127.0.0.1:9448` (host networking). A `0.0.0.0` listen serves IPv4 only; the optional `extra_listen` list adds listeners where one socket cannot serve both families |
+| `listen`, `metrics_listen` | `[::]:5448` (one IPv6-only socket, `IPV6_V6ONLY` on), `[::1]:9448` (host networking). Both must be IPv6: an IPv4 address, `0.0.0.0` included, or an IPv4-mapped one is refused at startup (R128) |
 | `data` | `/var/lib/logkeeper/data`: the keeper's WAL (under `segments/`) on the instance store |
 | `zone` | The instance's availability zone |
 | `certificate`, `private_key`, `ca` | The keeper's CA-issued identity and the cell CA. Fence replies are signed with this identity; there is no fence key |
 | `quiet_ms`, `segment_expiry_secs`, `capacity` | From `timings` |
-| `hints` | `cell`, `bucket` (`s3://<registers bucket>`), `advertise` (a list of every `host:port` the keeper is reachable at; this module renders `["<private IPv4>:5448", "[<IPv6>]:5448"]`: keeper subnets must be dual-stack and each keeper's interface takes one IPv6 address), `ttl_secs` (`timings.hint_ttl_secs`) |
+| `hints` | `cell`, `bucket` (`s3://<registers bucket>`), `advertise` (a list of 1 to 16 literal `[ipv6]:port` endpoints the keeper is reachable at; this module renders `["[<IPv6>]:5448"]` from the interface's IPv6 address, and a keeper without one does not start. An IPv4, IPv4-mapped or host-name entry is refused), `ttl_secs` (`timings.hint_ttl_secs`) |
 
 The runtime always uses full durability. `in_flight_memory_mib` configures a
 shared request and reply budget across all connections. Identity reloads
@@ -224,7 +239,7 @@ keeper certificates of at most 7 days (`pki.validity_days`).
 ## Monitor
 
 Each Terraform-managed keeper serves Prometheus text at
-`http://127.0.0.1:9448/metrics`. Scrape on the keeper host, or configure a TLS
+`http://[::1]:9448/metrics`. Scrape on the keeper host, or configure a TLS
 proxy for a central scraper. A keeper configured to bind outside loopback
 requires `metrics_bearer_token_file`. The keeper exports the following series.
 
@@ -244,7 +259,7 @@ For a node-local scraper, set `job="logkeeper"` and label the keeper's zone.
 ```yaml
 - job_name: logkeeper
   static_configs:
-    - targets: ["127.0.0.1:9448"]
+    - targets: ["[::1]:9448"]
       labels:
         zone: eu-west-1a
 ```

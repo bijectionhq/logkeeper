@@ -458,7 +458,7 @@ async fn the_node_reuses_one_tls_connection_and_opens_at_most_two_under_load() {
         .acceptor()
         .unwrap();
     let node = keeper(&issuer, &roots, 7, "p");
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let transport = connect(node, Arc::new(StaticDiscovery::new([(id, address)])));
     let sockets = Arc::new(AtomicUsize::new(0));
@@ -548,7 +548,7 @@ async fn the_keeper_refuses_the_previous_transport_format() {
         .acceptor()
         .unwrap();
     let connector = keeper(&issuer, &roots, 7, "p").connector().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
@@ -694,7 +694,7 @@ async fn a_renewal_is_presented_on_new_handshakes_while_an_established_connectio
     );
     let files = Files::new(&ca, &first, &key);
     let reloading = Arc::new(files.load());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = echo_keeper(listener, Arc::clone(&reloading));
 
@@ -770,7 +770,7 @@ async fn an_expired_certificate_is_neither_presented_nor_signed_with_until_renew
     assert_eq!(reloading.validity().standing(now_ms()), Standing::Invalid);
     assert!(reloading.sign(SignKind::Fenced, b"m").is_err());
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = echo_keeper(listener, Arc::clone(&reloading));
     let connector = keeper(&issuer, &roots, 7, "p").connector().unwrap();

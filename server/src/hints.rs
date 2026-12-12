@@ -33,9 +33,8 @@ pub struct Advertiser {
     pub cell: CellId,
     pub keeper: KeeperId,
     pub zone: Zone,
-    /// Every address its segment wire is reachable at, canonical
-    /// (`logkeeper_proto::canonical_addresses`): IPv4 and IPv6 of a
-    /// dual-stack keeper.
+    /// Every IPv6 endpoint its segment wire is reachable at, canonical
+    /// (`logkeeper_proto::canonical_addresses`; never IPv4, R128).
     pub addresses: Vec<String>,
     pub ttl_ms: u64,
     pub drift_ms: u64,
@@ -119,7 +118,7 @@ mod tests {
             cell: CellId::new("c1").unwrap(),
             keeper: KeeperId(keeper),
             zone: Zone::new("a").unwrap(),
-            addresses: vec!["127.0.0.1:7000".into()],
+            addresses: vec!["[::1]:7000".into()],
             ttl_ms: 10_000,
             drift_ms: 0,
             capacity: 100,
@@ -271,7 +270,7 @@ mod tests {
             KeeperHint::of(
                 KeeperId(k),
                 Zone::new("a").unwrap(),
-                ["h:1"],
+                ["[::1]:1"],
                 HintState::Active,
                 9_000,
                 1,
@@ -297,7 +296,7 @@ mod tests {
             KeeperHint::of(
                 KeeperId(k),
                 Zone::new("a").unwrap(),
-                ["h:1"],
+                ["[::1]:1"],
                 HintState::Active,
                 9_000,
                 1,

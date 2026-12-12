@@ -134,8 +134,8 @@ impl LeaseDirectory {
     }
 
     /// Resolve an assignment with the same signed addresses placement
-    /// publishes: every address of the keeper (IPv4 and IPv6 of a
-    /// dual-stack keeper), canonical.
+    /// publishes: every IPv6 endpoint of the keeper (R128: never IPv4),
+    /// canonical.
     pub async fn endpoints(
         &self,
         objects: &dyn Objects,

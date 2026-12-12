@@ -11,7 +11,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/../terraform/logkeeper-cluster/keeper.sh"
 
 rendered=$(render_config "$here/keeper-deployment.json" \
-    3f2504e0-4f89-41d3-9a0c-0305e82c3301 eu-west-1a 10.0.1.17:5448 '[fd00::17]:5448')
+    3f2504e0-4f89-41d3-9a0c-0305e82c3301 eu-west-1a '[fd00::17]:5448')
 if [[ ${1:-} == --update ]]; then
     printf '%s\n' "$rendered" > "$here/keeper.example.json"
     exit 0

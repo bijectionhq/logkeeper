@@ -7,30 +7,23 @@
 //! TLS, certificates and connections are `logkeeper-net`'s; the state
 //! machine and its store are `logkeeper-keeper`'s.
 
-use std::{
-    io,
-    net::SocketAddr,
-    sync::Arc,
-    task::Poll,
-    time::Duration,
-};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId};
 use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
 use logkeeper_net::{
-    Family, NodeIdentity, ReloadingIdentity, SegmentService, Standing, TransportBudget, Validity,
+    NodeIdentity, ReloadingIdentity, SegmentService, Standing, TransportBudget, Validity,
     serve_connection,
 };
-use logkeeper_proto::{addresses_encodable, canonical_addresses};
-use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::watch,
-    task::JoinSet,
+use logkeeper_proto::{
+    MemberAddressError, addresses_encodable, canonical_addresses, member_address,
 };
+use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::Config, forwarding, forwarding::PoolDemand, hints, membership::Membership, metrics,
+    config::{Config, listen_address},
+    forwarding, forwarding::PoolDemand, hints, membership::Membership, metrics,
     service::KeeperService,
 };
 
@@ -40,19 +33,18 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 impl Config {
     /// Open the segment store (ciphertext only, zero keys) and serve the
-    /// segment wire on every one of `listeners` ([`Config::bind`]: `listen`,
-    /// dual-stack for `[::]`, then `extra_listen`) until `stop`, hot-reloading the identity
-    /// whenever its certificate, private key, or CA files change on disk
-    /// (SPEC §7.2). The host renews the certificate; the keeper reports where
-    /// it stands (SPEC §7.3).
-    pub async fn serve(
-        self,
-        listeners: Vec<TcpListener>,
-        stop: CancellationToken,
-    ) -> io::Result<()> {
-        if listeners.is_empty() {
-            return Err(invalid("a keeper serves at least one listener"));
-        }
+    /// segment wire on `listener` ([`Config::bind`]) until `stop`,
+    /// hot-reloading the identity whenever its certificate, private key, or
+    /// CA files change on disk (SPEC §7.2). The host renews the certificate;
+    /// the keeper reports where it stands (SPEC §7.3).
+    ///
+    /// Member networking is IPv6 only (R128): the configuration must
+    /// [validate](Config::validate), `listener` must be bound to an IPv6
+    /// address, and a peer arriving from an IPv4 or IPv4-mapped address is
+    /// closed before TLS (`admit_peer`).
+    pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
+        self.validate()?;
+        listen_address("listen", listener.local_addr()?)?;
         let budget = TransportBudget::from_mib(self.in_flight_memory_mib)?;
         let metrics = metrics::bind(
             self.metrics_listen,
@@ -88,7 +80,7 @@ impl Config {
             &self,
             &cell,
             &reloading,
-            &listeners,
+            &listener,
             &segments,
             demand,
             &forwarding_metrics,
@@ -107,7 +99,7 @@ impl Config {
 
         let service = Arc::new(KeeperService { store: segments }) as Arc<dyn SegmentService>;
         accept_connections(
-            &listeners,
+            &listener,
             &reloading,
             &service,
             &cell,
@@ -332,7 +324,7 @@ async fn start_hints(
     config: &Config,
     cell: &CellId,
     identity: &Arc<ReloadingIdentity>,
-    listeners: &[TcpListener],
+    listener: &TcpListener,
     segments: &Arc<SegmentStore>,
     demand: Option<Arc<PoolDemand>>,
     forwarding_metrics: &Arc<metrics::ForwardingMetrics>,
@@ -342,8 +334,9 @@ async fn start_hints(
     if let Some(hints) = config.hints.clone() {
         use hints::{Advertiser, FileObjects};
         use logkeeper_net::S3Objects;
+        let advertise = hints.advertised()?;
         let (objects, addresses, local): (Arc<dyn logkeeper_proto::Objects>, Vec<String>, _) =
-            match (&hints.bucket, &hints.directory, hints.advertise) {
+            match (&hints.bucket, &hints.directory, advertise) {
                 (Some(bucket), None, advertise) if !advertise.is_empty() => {
                     let bucket = bucket
                         .strip_prefix("s3://")
@@ -356,22 +349,16 @@ async fn start_hints(
                     )
                 }
                 (None, Some(directory), advertise) if advertise.is_empty() => {
-                    // A loopback keeper advertises each of its listeners,
-                    // `::1` as well as `127.0.0.1`.
-                    let addresses = listeners
-                        .iter()
-                        .map(TcpListener::local_addr)
-                        .collect::<io::Result<Vec<SocketAddr>>>()?;
-                    if !directory.is_absolute()
-                        || !addresses.iter().all(|address| address.ip().is_loopback())
-                    {
+                    // A loopback keeper advertises its `::1` listener.
+                    let address = listen_address("listen", listener.local_addr()?)?;
+                    if !directory.is_absolute() || !address.ip().is_loopback() {
                         return Err(invalid(
-                            "hints.directory requires an absolute path and loopback listeners",
+                            "hints.directory requires an absolute path and a ::1 listener",
                         ));
                     }
                     (
                         Arc::new(FileObjects(directory.clone())),
-                        addresses.iter().map(SocketAddr::to_string).collect(),
+                        vec![address.to_string()],
                         true,
                     )
                 }
@@ -384,7 +371,7 @@ async fn start_hints(
         let addresses = canonical_addresses(addresses);
         if !addresses_encodable(&addresses) {
             return Err(invalid(
-                "hints.advertise takes 1 to 16 distinct non-empty host:port addresses",
+                "hints.advertise takes 1 to 16 distinct IPv6 [address]:port endpoints",
             ));
         }
         let keeper = KeeperId(identity.node().0);
@@ -423,7 +410,6 @@ async fn start_hints(
                 demand.clone(),
                 routing,
                 segments,
-                Family::of(config.listen.ip()),
             )?;
             let segments = segments.clone();
             let stop = stop.clone();
@@ -485,29 +471,16 @@ async fn start_hints(
     Ok(())
 }
 
-/// The next connection on any of `listeners`, polling them round-robin from
-/// `next` so a busy listener does not starve the others. Cancel safe.
-async fn accept_any(
-    listeners: &[TcpListener],
-    next: &mut usize,
-) -> io::Result<(TcpStream, SocketAddr)> {
-    std::future::poll_fn(|cx| {
-        let count = listeners.len();
-        for offset in 0..count {
-            let at = (*next + offset) % count;
-            if let Poll::Ready(accepted) = listeners[at].poll_accept(cx) {
-                *next = (at + 1) % count;
-                return Poll::Ready(accepted);
-            }
-        }
-        Poll::Pending
-    })
-    .await
+/// Whether the keeper admits a connection from `peer`: member networking
+/// is IPv6 only (R128), so an IPv4 or IPv4-mapped peer is refused before
+/// TLS (`logkeeper_proto::member_address`).
+pub(crate) fn admit_peer(peer: SocketAddr) -> Result<(), MemberAddressError> {
+    member_address(peer).map(drop)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn accept_connections(
-    listeners: &[TcpListener],
+    listener: &TcpListener,
     reloading: &ReloadingIdentity,
     service: &Arc<dyn SegmentService>,
     cell: &CellId,
@@ -516,7 +489,6 @@ async fn accept_connections(
     budget: &TransportBudget,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
-    let mut next = 0;
     let result = loop {
         tokio::select! {
             () = stop.cancelled() => break Ok(()),
@@ -528,9 +500,17 @@ async fn accept_connections(
                 }
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
-            accepted = accept_any(listeners, &mut next) => {
+            accepted = listener.accept() => {
                 let socket = match accepted {
-                    Ok((socket, _)) => socket,
+                    Ok((socket, peer)) => {
+                        if let Err(reason) = admit_peer(peer) {
+                            // Closed before TLS: nothing is read or written.
+                            drop(socket);
+                            eprintln!("logkeeper keeper: refused peer {peer} before TLS: {reason}");
+                            continue;
+                        }
+                        socket
+                    }
                     Err(error) => {
                         eprintln!("logkeeper keeper: accept failed: {error}");
                         tokio::time::sleep(Duration::from_millis(100)).await;

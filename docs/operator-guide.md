@@ -25,21 +25,24 @@ fields the AWS module supplies.
   same value on the nodes. An empty segment can expire after
   `segment_expiry_secs`, which must be at least 60 times the quiet interval.
   A keeper at `capacity` can refuse new segments with `SegRefusal::Full`.
-- `listen` is the segment wire's listener. `[::]:5448` binds one dual-stack
-  socket (`IPV6_V6ONLY` off) serving IPv4 and IPv6; `0.0.0.0:5448` serves
-  IPv4 only. On a host where one socket cannot serve both families, list
-  the other listener in `extra_listen` (for example `["[::]:5448"]` beside
-  `0.0.0.0:5448`).
+- Member networking is IPv6 only (R128). Every member reuses one local IPv4
+  block, for NAT/NAT64 and IPv4-only AWS endpoints only, so a keeper never
+  advertises, listens on or admits IPv4.
+- `listen` is the segment wire's listener, an IPv6 address: `[::]:5448`
+  binds one IPv6-only socket (`IPV6_V6ONLY` on). An IPv4 `listen`, `0.0.0.0`
+  included, or an IPv4-mapped one is refused at startup (`AddressRefused`),
+  and the keeper closes a peer arriving from an IPv4-mapped address before
+  TLS. `metrics_listen` is IPv6 too (`[::1]:9448`).
 - `hints` advertises the keeper's addresses and liveness under `hint/<cell>/`,
   in its leaf `hint/<cell>/<zone>/b<prefix>/` of its zone's bucket trie. The
   trie splits itself as keepers join (no leaf holds more than 64), so there
   is no bucket count to configure. Hosted keepers publish to the registers
-  bucket, advertising `hints.advertise`: a list of every `host:port` the
-  keeper is reachable at, for example `["10.0.1.17:5448",
-  "[fd00::17]:5448"]` on a dual-stack host (a single string is refused).
-  Nodes dial their preferred family first and fall back to the other. For
-  local development loopback listeners (`127.0.0.1` or `::1`) can publish
-  their own addresses to an absolute `hints.directory`.
+  bucket, advertising `hints.advertise`: a list of 1 to 16 literal
+  `[ipv6]:port` endpoints the keeper is reachable at, for example
+  `["[fd00::17]:5448"]` (a single string is refused, and so is an IPv4,
+  IPv4-mapped or host-name entry). Nodes try the addresses in order and
+  never dial IPv4. For local development a `::1` listener can publish its
+  own address to an absolute `hints.directory`.
 - Owner-addressed pool feeds require `advance_directory` on the keepers,
   with the application pools and shared drift bound. The directory uses
   the same storage as `hints`. For Terraform pass `advance_directory.pools`

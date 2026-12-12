@@ -16,7 +16,7 @@
 //!
 //! ```sh
 //! cargo run --release --features stream --example delay-proxy -- \
-//!     --link 127.0.0.1:7101=127.0.0.1:7001/3/1 --link 127.0.0.1:7102=127.0.0.1:7002/0.5
+//!     --link "[::1]:7101=[::1]:7001/3/1" --link "[::1]:7102=[::1]:7002/0.5"
 //! ```
 
 use std::{net::SocketAddr, time::Duration};

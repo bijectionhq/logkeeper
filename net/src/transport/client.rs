@@ -1,6 +1,6 @@
 //! The mutual-TLS implementation of the keeper transport.
 
-use std::{io, net::SocketAddr, pin::pin, sync::Arc, time::Duration};
+use std::{io, net::SocketAddrV6, pin::pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, Caller, IdentityId, KeeperId, NodeId};
@@ -82,7 +82,7 @@ impl Client {
                 .locate(keeper)
                 .await
                 .map_err(|_| TransportError::Unreachable)?;
-            dial(&addresses, self.discovery.prefer(), |address| {
+            dial(&addresses, |address| {
                 self.open_address(keeper, address, connector, &tls.roots)
             })
             .await
@@ -94,7 +94,7 @@ impl Client {
     async fn open_address(
         &self,
         keeper: KeeperId,
-        address: SocketAddr,
+        address: SocketAddrV6,
         connector: &TlsConnector,
         roots: &RootCertStore,
     ) -> Result<Opened, TransportError> {
@@ -104,7 +104,8 @@ impl Client {
         socket
             .set_nodelay(true)
             .map_err(|_| TransportError::Unreachable)?;
-        // The verifier checks the keeper URI identity for every address.
+        // The verifier checks the keeper URI identity, never an address or IP
+        // SAN (R128: every dialed address is IPv6).
         let name = ServerName::try_from("logkeeper").expect("valid placeholder name");
         let channel = connector
             .connect(name, socket)

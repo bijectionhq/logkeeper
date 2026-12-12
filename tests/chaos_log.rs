@@ -1794,6 +1794,12 @@ enum Advert {
     Withdrawn,
 }
 
+/// Keeper `k`'s IPv6 endpoint in hints (member networking is IPv6 only).
+fn hint_address(k: u128) -> String {
+    let ip = std::net::Ipv6Addr::from((0xfd00_u128 << 112) | (k & ((1 << 112) - 1)));
+    std::net::SocketAddrV6::new(ip, 5448, 0, 0).to_string()
+}
+
 /// The scale cell: keepers and their hints, and the churn applied to them.
 struct ScaleCell {
     keepers: MemoryKeepers,
@@ -1817,7 +1823,7 @@ impl ScaleCell {
         let hint = KeeperHint::of(
             keeper,
             self.zone_of[&keeper].clone(),
-            [format!("{:032x}", keeper.0)],
+            [hint_address(keeper.0)],
             state,
             expires,
             1_000,
