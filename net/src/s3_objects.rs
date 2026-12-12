@@ -1,6 +1,9 @@
+use std::fmt;
+
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::SharedHttpClient;
 use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use logkeeper_contract::BoxFuture;
@@ -8,13 +11,140 @@ use logkeeper_contract::BoxFuture;
 use logkeeper_proto::{Bucket, Condition, Objects, RegisterError, Tag, TaggedObject, Versioning};
 
 const MAX_KEY_BYTES: usize = 1024;
-const LIST_PAGE_LIMIT: i32 = 1000;
+const LIST_PAGE_LIMIT: usize = 1000;
 
-/// One S3 listing page. Pass `next` back with the same prefix to continue.
+/// Opaque S3 continuation token for the same bucket and prefix.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Continuation(String);
+
+impl Continuation {
+    pub fn new(token: impl Into<String>) -> Result<Self, ListError> {
+        let token = token.into();
+        if token.trim().is_empty() {
+            return Err(ListError::InvalidContinuation);
+        }
+        Ok(Self(token))
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+/// A listed key and the metadata supplied by S3.
 #[derive(Debug)]
-pub struct ObjectPage {
-    pub keys: Vec<String>,
-    pub next: Option<String>,
+pub struct ListedObject {
+    pub key: String,
+    pub size: Option<i64>,
+    pub e_tag: Option<String>,
+}
+
+/// One S3 listing page. Pass `next` back with the same bucket and prefix to continue.
+#[derive(Debug)]
+pub struct Page {
+    pub keys_with_metadata: Vec<ListedObject>,
+    pub next: Option<Continuation>,
+}
+
+#[derive(Debug)]
+pub enum ListError {
+    InvalidBucket,
+    InvalidPrefix,
+    InvalidLimit,
+    InvalidContinuation,
+    InvalidKey,
+    PageLimitExceeded,
+    MissingTruncationStatus,
+    TruncatedWithoutContinuation,
+    Request(Box<SdkError<ListObjectsV2Error>>),
+}
+
+impl fmt::Display for ListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::InvalidBucket => "an S3 bucket is required",
+            Self::InvalidPrefix => "object prefix exceeds the S3 key limit",
+            Self::InvalidLimit => "S3 listing limit must be between 1 and 1000",
+            Self::InvalidContinuation => "S3 continuation token is blank",
+            Self::InvalidKey => "S3 listing returned an invalid key for the requested prefix",
+            Self::PageLimitExceeded => "S3 listing exceeded the requested page limit",
+            Self::MissingTruncationStatus => "S3 listing did not report whether it was truncated",
+            Self::TruncatedWithoutContinuation => "truncated S3 listing did not advance",
+            Self::Request(error) => return fmt::Display::fmt(error, f),
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for ListError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Request(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+/// List one bounded page of S3 objects. An empty prefix lists from the bucket root.
+pub async fn list_page(
+    client: &Client,
+    bucket: &str,
+    prefix: &str,
+    after: Option<Continuation>,
+    limit: usize,
+) -> Result<Page, ListError> {
+    if bucket.trim().is_empty() {
+        return Err(ListError::InvalidBucket);
+    }
+    if prefix.len() > MAX_KEY_BYTES {
+        return Err(ListError::InvalidPrefix);
+    }
+    if !(1..=LIST_PAGE_LIMIT).contains(&limit) {
+        return Err(ListError::InvalidLimit);
+    }
+
+    let after = after.map(Continuation::into_string);
+    let page = client
+        .list_objects_v2()
+        .bucket(bucket)
+        .set_prefix((!prefix.is_empty()).then(|| prefix.to_owned()))
+        .max_keys(limit as i32)
+        .set_continuation_token(after.clone())
+        .send()
+        .await
+        .map_err(|error| ListError::Request(Box::new(error)))?;
+    let next = match page.is_truncated() {
+        Some(false) => None,
+        Some(true) => Some(
+            page.next_continuation_token()
+                .filter(|next| Some(*next) != after.as_deref())
+                .and_then(|next| Continuation::new(next).ok())
+                .ok_or(ListError::TruncatedWithoutContinuation)?,
+        ),
+        None => return Err(ListError::MissingTruncationStatus),
+    };
+    if page.contents().len() > limit {
+        return Err(ListError::PageLimitExceeded);
+    }
+    let keys_with_metadata = page
+        .contents()
+        .iter()
+        .map(|object| {
+            let key = object
+                .key()
+                .filter(|key| valid_key_length(key) && key.starts_with(prefix))
+                .ok_or(ListError::InvalidKey)?;
+            Ok(ListedObject {
+                key: key.to_owned(),
+                size: object.size(),
+                e_tag: object.e_tag().map(str::to_owned),
+            })
+        })
+        .collect::<Result<_, ListError>>()?;
+    Ok(Page {
+        keys_with_metadata,
+        next,
+    })
 }
 
 /// S3 objects with tagged reads and conditional writes through [`Objects`].
@@ -68,64 +198,14 @@ impl S3Objects {
             .map_err(classify)?;
         Ok(())
     }
+}
 
-    /// List one bounded page of keys with the given prefix.
-    pub async fn list_prefix(
-        &self,
-        prefix: &str,
-        page_token: Option<&str>,
-    ) -> Result<ObjectPage, RegisterError> {
-        if prefix.len() > MAX_KEY_BYTES {
-            return Err(RegisterError::Failed(
-                "object prefix exceeds the S3 key limit".into(),
-            ));
-        }
-        let page = self
-            .client
-            .list_objects_v2()
-            .bucket(&self.bucket)
-            .prefix(prefix)
-            .max_keys(LIST_PAGE_LIMIT)
-            .set_continuation_token(page_token.map(str::to_owned))
-            .send()
-            .await
-            .map_err(classify_read)?;
-        if page.contents().len() > LIST_PAGE_LIMIT as usize {
-            return Err(RegisterError::Failed(
-                "object listing exceeded its page limit".into(),
-            ));
-        }
-        let keys = page
-            .contents()
-            .iter()
-            .map(|object| {
-                let key = object
-                    .key()
-                    .filter(|key| key.starts_with(prefix))
-                    .ok_or_else(|| {
-                        RegisterError::Failed(format!("invalid object while listing {prefix:?}"))
-                    })?;
-                validate_key(key)?;
-                Ok(key.to_owned())
-            })
-            .collect::<Result<_, RegisterError>>()?;
-        let next = if page.is_truncated() == Some(true) {
-            let token = page
-                .next_continuation_token()
-                .filter(|next| !next.is_empty() && Some(*next) != page_token)
-                .ok_or_else(|| {
-                    RegisterError::Failed(format!("listing {prefix:?} did not advance"))
-                })?;
-            Some(token.to_owned())
-        } else {
-            None
-        };
-        Ok(ObjectPage { keys, next })
-    }
+fn valid_key_length(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_KEY_BYTES
 }
 
 fn validate_key(key: &str) -> Result<(), RegisterError> {
-    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+    if !valid_key_length(key) {
         return Err(RegisterError::Failed("invalid S3 object key length".into()));
     }
     Ok(())
@@ -304,8 +384,19 @@ impl Bucket for S3Objects {
             let mut keys = Vec::new();
             let mut continuation = None;
             loop {
-                let page = self.list_prefix(prefix, continuation.as_deref()).await?;
-                keys.extend(page.keys);
+                let page = list_page(
+                    &self.client,
+                    &self.bucket,
+                    prefix,
+                    continuation,
+                    LIST_PAGE_LIMIT,
+                )
+                .await
+                .map_err(|error| match error {
+                    ListError::Request(error) => classify_read(*error),
+                    error => RegisterError::Failed(error.to_string()),
+                })?;
+                keys.extend(page.keys_with_metadata.into_iter().map(|object| object.key));
                 continuation = page.next;
                 if continuation.is_none() {
                     return Ok(keys);
