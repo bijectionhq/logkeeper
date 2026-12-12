@@ -286,7 +286,13 @@ async fn run(
                 };
                 match change {
                     RoutingChange::Install(update) => {
-                        if let Some(view) = views::install(&mut views, update, &store, &metrics, &capacity) {
+                        if let Some(view) = views::install(
+                            &mut views,
+                            update,
+                            &store,
+                            &metrics,
+                            &capacity,
+                        ) {
                             let now = wall_us();
                             for route in view.streams.values().filter(|route| route.local_owner) {
                                 rate_work.at(route.stream.clone(), now);
@@ -301,18 +307,31 @@ async fn run(
                 let _ = installed.send(());
             }
             Some(drain) = drains.recv() => {
-                if let Some(view) = views.get(&drain.scope).filter(|view| view.epoch == drain.epoch) {
+                if let Some(view) = views
+                    .get(&drain.scope)
+                    .filter(|view| view.epoch == drain.epoch)
+                {
                     view.drain(drain.cut, capacity.clone(), drain.done);
                 }
             }
             Some((epoch, stream)) = retries.recv() => {
-                if views.get(&stream.scope).is_some_and(|view| view.epoch == epoch) {
+                if views
+                    .get(&stream.scope)
+                    .is_some_and(|view| view.epoch == epoch)
+                {
                     rate_work.at(stream, wall_us().saturating_add(5_000_000));
                 }
             }
             () = dispatch::due(&store, deadline) => {
                 dispatch::run_turn(
-                    &store, &mut views, &metrics, &demand, &mut rate_work, &proposals, &retry, &capacity,
+                    &store,
+                    &mut views,
+                    &metrics,
+                    &demand,
+                    &mut rate_work,
+                    &proposals,
+                    &retry,
+                    &capacity,
                 );
             }
         }

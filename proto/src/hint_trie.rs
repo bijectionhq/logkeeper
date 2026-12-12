@@ -3,7 +3,7 @@ use logkeeper_contract::{BoxFuture, Zone};
 
 use crate::hint::{
     BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, KeeperHint, LeafWrite,
-    MAX_BUCKET_READS, bucket_step, hint_hash, hint_object_key, hint_members_key, leaf_write,
+    MAX_BUCKET_READS, bucket_step, hint_hash, hint_members_key, leaf_write,
 };
 use crate::objects::{Condition, Objects, RegisterError};
 

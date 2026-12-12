@@ -20,6 +20,8 @@ use crate::{
     metrics::{ForwardingLane, ForwardingMetrics},
 };
 
+mod start;
+
 pub(super) struct Route {
     pub(super) stream: AdvanceStream,
     pub(super) stop: CancellationToken,
@@ -51,121 +53,6 @@ async fn backoff(delay: &mut Duration) {
 }
 
 impl Route {
-    pub(super) fn start(
-        store: Arc<SegmentStore>,
-        metrics: Arc<ForwardingMetrics>,
-        transport: Arc<dyn Transport>,
-        stream: AdvanceStream,
-        view: u64,
-        members: Arc<[KeeperId]>,
-        previous: Option<(u64, &[KeeperId])>,
-        forward_source: bool,
-        capacity: Arc<Semaphore>,
-    ) -> Self {
-        let stop = CancellationToken::new();
-        let local = KeeperId(transport.node_id().0);
-        let forwarder = Arc::new(AdvanceForwarder::new(
-            store.clone(),
-            metrics,
-            transport,
-            stream.clone(),
-            view,
-            &members,
-        ));
-        let is_owner = forwarder.owners().contains(&local);
-        let peers = forwarder
-            .owners()
-            .iter()
-            .map(|&owner| {
-                let signals = Signals::default();
-                if forward_source && members.contains(&local) {
-                    let (store, forwarder, stop, ready, capacity, scope) = (
-                        store.clone(),
-                        forwarder.clone(),
-                        stop.clone(),
-                        signals.source.clone(),
-                        capacity.clone(),
-                        stream.scope.clone(),
-                    );
-                    tokio::spawn(async move {
-                        let _ = stop
-                            .run_until_cancelled(source_lane(
-                                &store, &forwarder, &scope, owner, &ready, &capacity,
-                            ))
-                            .await;
-                    });
-                }
-                if is_owner && owner != local {
-                    let (forwarder, stop, ready, capacity, reset) = (
-                        forwarder.clone(),
-                        stop.clone(),
-                        signals.checkpoint.clone(),
-                        capacity.clone(),
-                        signals.checkpoint_reset.clone(),
-                    );
-                    tokio::spawn(async move {
-                        let _ = stop
-                            .run_until_cancelled(checkpoint_lane(
-                                &forwarder, owner, &ready, &reset, &capacity,
-                            ))
-                            .await;
-                    });
-                }
-                if let Some((epoch, previous)) = previous
-                    && previous.contains(&local)
-                    && owner != local
-                {
-                    let (forwarder, stop, capacity, ready) = (
-                        forwarder.clone(),
-                        stop.clone(),
-                        capacity.clone(),
-                        signals.handoff.clone(),
-                    );
-                    let newly_ranked = !previous.contains(&owner);
-                    tokio::spawn(async move {
-                        let relay = async {
-                            if !newly_ranked {
-                                ready.notified().await;
-                            }
-                            loop {
-                                handoff_lane(&forwarder, owner, epoch, &capacity).await;
-                                ready.notified().await;
-                            }
-                        };
-                        let _ = stop
-                            .run_until_cancelled(tokio::time::timeout(HANDOFF_GRACE, relay))
-                            .await;
-                    });
-                }
-                signals
-            })
-            .collect();
-        let catchup = is_owner.then(|| {
-            let (send, receive) = watch::channel(None);
-            let (forwarder, stop) = (forwarder.clone(), stop.clone());
-            let (targets, departed) = catchup_targets(&members, previous.map(|(_, owners)| owners));
-            tokio::spawn(async move {
-                let _ = stop
-                    .run_until_cancelled(catchup_lane(
-                        forwarder, &targets, &departed, receive, capacity,
-                    ))
-                    .await;
-            });
-            send
-        });
-        let route = Self {
-            stream,
-            stop,
-            peers,
-            forwarder,
-            local_owner: is_owner,
-            forward_source,
-            catchup,
-        };
-        route.checkpoint();
-        route
-    }
-
     pub(super) fn boundaries(
         &self,
         store: Arc<SegmentStore>,
@@ -286,20 +173,6 @@ fn redeliver_peer(peer: &mut Signals, generation: u128, now: tokio::time::Instan
     peer.checkpoint.notify_one();
     peer.handoff.notify_one();
     true
-}
-
-fn catchup_targets(
-    members: &[KeeperId],
-    previous: Option<&[KeeperId]>,
-) -> (Vec<KeeperId>, Vec<KeeperId>) {
-    let departed = previous.map_or_else(Vec::new, |owners| {
-        owners
-            .iter()
-            .copied()
-            .filter(|keeper| !members.contains(keeper))
-            .collect()
-    });
-    (members.to_vec(), departed)
 }
 
 async fn catchup_lane(
@@ -660,7 +533,7 @@ mod tests {
     fn catchup_targets_include_departed_predecessor_owners_without_duplicates() {
         let members = [KeeperId(2), KeeperId(3)];
         let previous = [KeeperId(1), KeeperId(2)];
-        let (targets, departed) = catchup_targets(&members, Some(&previous));
+        let (targets, departed) = super::start::catchup_targets(&members, Some(&previous));
         assert_eq!(targets, vec![KeeperId(2), KeeperId(3)]);
         assert_eq!(departed, vec![KeeperId(1)]);
     }
