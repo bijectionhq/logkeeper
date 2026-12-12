@@ -390,10 +390,9 @@ async fn start_hints(
             let segments = segments.clone();
             let stop = stop.clone();
             background.spawn(async move {
-                let _ = stop
-                    .run_until_cancelled(membership.run(&segments, period))
-                    .await;
-                Ok(())
+                stop.run_until_cancelled(membership.run(segments, period))
+                    .await
+                    .unwrap_or(Ok(()))
             });
         }
         let segments = Arc::clone(segments);

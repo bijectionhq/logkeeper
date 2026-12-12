@@ -1789,7 +1789,7 @@ status: todo
 files: keyhome/src/home.rs; keyhome/src/segment.rs; keyhome/README.md
 obligation: Model the key home as two maps from path to (revision, payload | tombstone), with conditional primary
   writes, monotone secondary writes, plain deletes in both, and failures at any point.
-  (1) When `KeyHome::{write, tombstone, settle, follow_stored}` or `SegmentKeys::create_segment_key` succeeds,
+  (1) When `KeyHome::{write, tombstone, settle}` or `SegmentKeys::create_segment_key` succeeds,
   the secondary holds that path at the observed or written primary revision or a later one. This includes a retry
   that finds its change at the primary. Segment-key creation also requires a replicated wrapping KEK.
   (2) A successful retry establishes (1), including a retry after the primary accepted a tombstone and following
@@ -1799,9 +1799,9 @@ obligation: Model the key home as two maps from path to (revision, payload | tom
   (4) An availability fallback cannot return a key erased by an acknowledged operation. It can return a revision
   preceding an unacknowledged erasure until the primary's change reaches the secondary.
   RTDB owns the publication-keyring puncture and fork-family destruction obligations over this storage law.
-maps-to: `KeyHome::{read, write, follow, settle, follow_stored, tombstone, delete}`;
+maps-to: `KeyHome::{read, write, follow, settle, tombstone, delete}`;
   `SegmentKeys::{pool_kek, create_segment_key, delete_segment_key}`
-mutation-controls: Let `follow_stored` accept a secondary-served copy as settlement (breaks (1)); skip following
+mutation-controls: Let `settle` use a secondary-served copy as settlement (breaks (1)); skip following
   an existing tombstone (breaks (2)); allow `follow` to replace a higher secondary revision (breaks (3) and (4));
   skip KEK settlement before wrapping a segment key (breaks (1)).
 

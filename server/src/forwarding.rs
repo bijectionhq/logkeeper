@@ -224,7 +224,7 @@ impl RoutingPublisher {
         receiver
     }
 
-    pub(crate) fn proposals(&mut self) -> Vec<RangeProposal> {
+    pub(crate) fn proposals(&self) -> Vec<RangeProposal> {
         std::mem::take(&mut *self.proposals.lock().expect("range proposals"))
             .into_values()
             .collect()

@@ -200,21 +200,6 @@ impl KeyHome {
         }
     }
 
-    /// Brings the secondary up to `stored`, which [`Self::read`] returned for `relative`, where the caller acknowledges
-    /// that state without writing it. Only the primary's revision confirms anything, so a copy the secondary served is
-    /// settled from the primary instead ([`Self::settle`]).
-    pub(crate) async fn follow_stored(&self, relative: &str, stored: &StoredKey<'_>) -> Result<()> {
-        if !stored.primary {
-            return self.settle(relative).await.map(drop);
-        }
-        self.follow(
-            &self.path(relative)?,
-            stored.revision,
-            envelope(stored.revision, &stored.payload),
-        )
-        .await
-    }
-
     /// Writes `payload` over `current` (`None`: only where nothing is stored), in both buckets: success means the
     /// secondary holds this revision or a later one. A write that loses to a tombstone refuses [`Error::Punctured`].
     /// One that fails after the primary took it leaves the change there: whoever retries finds it made, and settles it
@@ -614,13 +599,6 @@ mod tests {
         assert!(
             matches!(home.settle("k").await, Err(Error::Busy(_))),
             "nothing is confirmed without the primary"
-        );
-        assert!(
-            matches!(
-                home.follow_stored("k", &fallback).await,
-                Err(Error::Unavailable(_))
-            ),
-            "nor by a copy the secondary served"
         );
         primary.set_down(false);
         assert!(
