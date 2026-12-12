@@ -1,9 +1,9 @@
 //! A key home on the local filesystem, for standalone and development deployments only.
 //!
-//! - [`FileKeyBucket`] keeps a bucket's objects as files under a directory. Its compare-and-swap holds only within one
-//!   process, under an in-process lock, and its tag is a SHA-256 of the content. An object's file carries the reserved
-//!   suffix [`LEAF_SUFFIX`], so `lineage/<l>` and `lineage/<l>/destroyed` coexist as a file and a directory beside it,
-//!   as they do as keys in an object-store bucket.
+//! - [`FileKeyBucket`] stores objects as files. All handles and processes lock one
+//!   file in the bucket root across conditional replacement and deletion.
+//!   Content hashes are tags. The reserved suffix [`LEAF_SUFFIX`] lets an object
+//!   coexist with objects below its path.
 //! - [`FileKms`] wraps keys under one AES-256-GCM key read from a local file, which it creates, mode 0600, on first
 //!   use.
 //!
@@ -11,6 +11,7 @@
 //! wrapping key sits beside the keys it wraps. A production key home uses two object-store buckets and a KMS.
 
 use std::{
+    fs::{File, OpenOptions},
     io::Write as _,
     path::{Component, Path, PathBuf},
 };
@@ -64,30 +65,42 @@ fn staged(path: &Path, bytes: &[u8], private: bool) -> Result<PathBuf> {
 
 /// The suffix of every object's file name; no path component may end in it, so no directory is mistaken for an object.
 pub const LEAF_SUFFIX: &str = ".obj";
+const LOCK_FILE: &str = ".keyhome-lock";
 
 /// Passive: one key-home bucket as a directory of files. Development only; see the module documentation.
 pub struct FileKeyBucket {
     name: String,
     root: PathBuf,
-    writes: parking_lot::Mutex<()>,
 }
 
 impl FileKeyBucket {
     /// The bucket `name`, whose objects live under `root`.
     pub fn new(name: impl Into<String>, root: impl Into<PathBuf>) -> Self {
-        Self { name: name.into(), root: root.into(), writes: parking_lot::Mutex::new(()) }
+        Self {
+            name: name.into(),
+            root: root.into(),
+        }
     }
 
     /// The file of the object `path` under the bucket's root: its last component suffixed with [`LEAF_SUFFIX`]. Refuses
-    /// any path that would leave the root, or any of whose components already ends in the suffix.
+    /// paths outside the root and paths using a reserved filename or suffix.
     fn file(&self, path: &str) -> Result<PathBuf> {
         let relative = Path::new(path);
-        let inside = !path.is_empty() && relative.components().all(|component| match component {
-            Component::Normal(name) => !name.to_string_lossy().ends_with(LEAF_SUFFIX),
-            _ => false,
-        });
-        let name = relative.file_name().filter(|_| inside).ok_or_else(|| Error::Invalid(format!("key path {path:?}")))?;
-        Ok(self.root.join(relative).with_file_name(format!("{}{LEAF_SUFFIX}", name.to_string_lossy())))
+        let inside = !path.is_empty()
+            && relative.components().all(|component| match component {
+                Component::Normal(name) => {
+                    name != LOCK_FILE && !name.to_string_lossy().ends_with(LEAF_SUFFIX)
+                }
+                _ => false,
+            });
+        let name = relative
+            .file_name()
+            .filter(|_| inside)
+            .ok_or_else(|| Error::Invalid(format!("key path {path:?}")))?;
+        Ok(self
+            .root
+            .join(relative)
+            .with_file_name(format!("{}{LEAF_SUFFIX}", name.to_string_lossy())))
     }
 
     fn read(file: &Path) -> Result<Option<(Bytes, Tag)>> {
@@ -101,9 +114,23 @@ impl FileKeyBucket {
         }
     }
 
+    fn lock_writes(&self) -> Result<File> {
+        std::fs::create_dir_all(&self.root)
+            .map_err(|error| io_error("opening the key bucket", error))?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(LOCK_FILE))
+            .map_err(|error| io_error("opening the key bucket lock", error))?;
+        lock.lock()
+            .map_err(|error| io_error("locking the key bucket", error))?;
+        Ok(lock)
+    }
+
     fn write(&self, path: &str, bytes: &[u8], condition: &Condition) -> Result<Tag> {
         let file = self.file(path)?;
-        let _write = self.writes.lock();
+        let _write = self.lock_writes()?;
         let current = Self::read(&file)?.map(|(_, tag)| tag);
         let holds = match condition {
             Condition::Absent => current.is_none(),
@@ -162,7 +189,7 @@ impl Bucket for FileKeyBucket {
         path: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(), RegisterError>> {
         let deleted = self.file(path).and_then(|file| {
-            let _write = self.writes.lock();
+            let _write = self.lock_writes()?;
             match std::fs::remove_file(&file) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -287,7 +314,8 @@ mod tests {
             Some((Bytes::from_static(b"one"), first.clone()))
         );
 
-        let second = bucket
+        let another = FileKeyBucket::new("primary", root.join("."));
+        let second = another
             .put_if(
                 "keys/d/a",
                 Bytes::from_static(b"two"),
@@ -307,10 +335,7 @@ mod tests {
             "a stale tag loses"
         );
         assert_eq!(
-            FileKeyBucket::new("primary", &root)
-                .get("keys/d/a")
-                .await
-                .unwrap(),
+            another.get("keys/d/a").await.unwrap(),
             Some((Bytes::from_static(b"two"), second)),
             "another handle on the same directory reads what was written"
         );
