@@ -7,6 +7,20 @@ use logkeeper_contract::BoxFuture;
 
 use logkeeper_proto::{Bucket, Condition, Objects, RegisterError, Tag, TaggedObject, Versioning};
 
+const MAX_KEY_BYTES: usize = 1024;
+const LIST_PAGE_LIMIT: i32 = 1000;
+
+/// One S3 listing page. Pass `next` back with the same prefix to continue.
+#[derive(Debug)]
+pub struct ObjectPage {
+    pub keys: Vec<String>,
+    pub next: Option<String>,
+}
+
+/// S3 objects with tagged reads and conditional writes through [`Objects`].
+///
+/// [`Objects::get`] returns the bytes and ETag, and [`Objects::put_if`]
+/// supports both create-only writes and replacement by ETag.
 #[derive(Clone, Debug)]
 pub struct S3Objects {
     client: Client,
@@ -39,6 +53,90 @@ impl S3Objects {
         let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
         Self::new(Client::new(&config), bucket)
     }
+
+    /// Delete only the object with the supplied ETag. S3 returns
+    /// [`RegisterError::Lost`] for a failed precondition.
+    pub async fn delete_if_match(&self, key: &str, tag: &Tag) -> Result<(), RegisterError> {
+        validate_key(key)?;
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .if_match(match_tag(tag)?)
+            .send()
+            .await
+            .map_err(classify)?;
+        Ok(())
+    }
+
+    /// List one bounded page of keys with the given prefix.
+    pub async fn list_prefix(
+        &self,
+        prefix: &str,
+        page_token: Option<&str>,
+    ) -> Result<ObjectPage, RegisterError> {
+        if prefix.len() > MAX_KEY_BYTES {
+            return Err(RegisterError::Failed(
+                "object prefix exceeds the S3 key limit".into(),
+            ));
+        }
+        let page = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(LIST_PAGE_LIMIT)
+            .set_continuation_token(page_token.map(str::to_owned))
+            .send()
+            .await
+            .map_err(classify_read)?;
+        if page.contents().len() > LIST_PAGE_LIMIT as usize {
+            return Err(RegisterError::Failed(
+                "object listing exceeded its page limit".into(),
+            ));
+        }
+        let keys = page
+            .contents()
+            .iter()
+            .map(|object| {
+                let key = object
+                    .key()
+                    .filter(|key| key.starts_with(prefix))
+                    .ok_or_else(|| {
+                        RegisterError::Failed(format!("invalid object while listing {prefix:?}"))
+                    })?;
+                validate_key(key)?;
+                Ok(key.to_owned())
+            })
+            .collect::<Result<_, RegisterError>>()?;
+        let next = if page.is_truncated() == Some(true) {
+            let token = page
+                .next_continuation_token()
+                .filter(|next| !next.is_empty() && Some(*next) != page_token)
+                .ok_or_else(|| {
+                    RegisterError::Failed(format!("listing {prefix:?} did not advance"))
+                })?;
+            Some(token.to_owned())
+        } else {
+            None
+        };
+        Ok(ObjectPage { keys, next })
+    }
+}
+
+fn validate_key(key: &str) -> Result<(), RegisterError> {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        return Err(RegisterError::Failed("invalid S3 object key length".into()));
+    }
+    Ok(())
+}
+
+fn match_tag(tag: &Tag) -> Result<&str, RegisterError> {
+    let tag = tag.0.as_str();
+    if tag.trim().is_empty() || tag.trim() == "*" {
+        return Err(RegisterError::Failed("an object ETag is required".into()));
+    }
+    Ok(tag)
 }
 
 fn classify<E: std::error::Error + Send + Sync + 'static>(
@@ -91,6 +189,7 @@ impl Objects for S3Objects {
         condition: Condition,
     ) -> BoxFuture<'a, Result<Tag, RegisterError>> {
         Box::pin(async move {
+            validate_key(key)?;
             let request = self
                 .client
                 .put_object()
@@ -99,7 +198,7 @@ impl Objects for S3Objects {
                 .body(ByteStream::from(bytes));
             let request = match condition {
                 Condition::Absent => request.if_none_match("*"),
-                Condition::Matches(tag) => request.if_match(tag.0),
+                Condition::Matches(tag) => request.if_match(match_tag(&tag)?),
             };
             match request.send().await {
                 Ok(output) => output
@@ -117,6 +216,7 @@ impl Objects for S3Objects {
         known: Option<&'a Tag>,
     ) -> BoxFuture<'a, Result<TaggedObject, RegisterError>> {
         Box::pin(async move {
+            validate_key(key)?;
             let request = self.client.get_object().bucket(&self.bucket).key(key);
             let request = match known {
                 Some(tag) => request.if_none_match(tag.0.as_str()),
@@ -180,6 +280,7 @@ impl Bucket for S3Objects {
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), RegisterError>> {
         Box::pin(async move {
+            validate_key(key)?;
             // S3 treats deleting a missing key as success. A missing bucket
             // must still fail because custody depends on both media.
             self.client
@@ -203,36 +304,12 @@ impl Bucket for S3Objects {
             let mut keys = Vec::new();
             let mut continuation = None;
             loop {
-                let page = self
-                    .client
-                    .list_objects_v2()
-                    .bucket(&self.bucket)
-                    .prefix(prefix)
-                    .set_continuation_token(continuation.clone())
-                    .send()
-                    .await
-                    .map_err(classify_read)?;
-                for object in page.contents() {
-                    let key = object
-                        .key()
-                        .filter(|key| key.starts_with(prefix))
-                        .ok_or_else(|| {
-                            RegisterError::Failed(format!(
-                                "invalid object while listing {prefix:?}"
-                            ))
-                        })?;
-                    keys.push(key.to_owned());
-                }
-                if page.is_truncated() != Some(true) {
+                let page = self.list_prefix(prefix, continuation.as_deref()).await?;
+                keys.extend(page.keys);
+                continuation = page.next;
+                if continuation.is_none() {
                     return Ok(keys);
                 }
-                let next = page
-                    .next_continuation_token()
-                    .filter(|next| !next.is_empty() && Some(*next) != continuation.as_deref())
-                    .ok_or_else(|| {
-                        RegisterError::Failed(format!("listing {prefix:?} did not advance"))
-                    })?;
-                continuation = Some(next.to_owned());
             }
         })
     }

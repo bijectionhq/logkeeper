@@ -49,4 +49,4 @@ pub use transport::{
 #[cfg(feature = "s3")]
 pub use aws_sdk_s3::config::SharedHttpClient;
 #[cfg(feature = "s3")]
-pub use s3_objects::S3Objects;
+pub use s3_objects::{ObjectPage, S3Objects};
