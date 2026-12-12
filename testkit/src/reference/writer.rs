@@ -271,7 +271,7 @@ impl MemoryLog {
         Ok(state.seal_at(segment.id, through, state.end()))
     }
 
-    /// HEADS-v1 H8: the seal of the batch holding `at`, in `segment` or in
+    /// The seal of the batch holding `at`, in `segment` or in
     /// a sealed predecessor this handle wrote (`commit = E(P)`).
     fn committed_seal_holding(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<BatchSeal> {
         if segment.genesis.writer != self.key

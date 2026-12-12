@@ -73,7 +73,7 @@ fn root_at(through: u64, masking_base: u64) -> Predecessor {
     };
     let prev_ref = SegmentRef::new(prev_genesis);
     let chain = chain_base(prev_ref.id);
-    // One batch from the predecessor's base (HEADS-v1 `previous_last`, `previous`).
+    // One batch starting at the predecessor's base.
     let seal = BatchSeal::sign_batch(
         &prev_signer,
         prev_ref.id,

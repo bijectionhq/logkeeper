@@ -177,7 +177,7 @@ impl MemoryLog {
 }
 
 impl MemoryLog {
-    /// HEADS-v1 H3: the seal of the last batch at or below the committed
+    /// The seal of the last batch at or below the committed
     /// position (`query`'s `commit`, the segment's end here); `None` while
     /// no batch is.
     fn latest_seal<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>> {
@@ -192,7 +192,7 @@ impl MemoryLog {
         })
     }
 
-    /// HEADS-v1 H4: the seals of batches ending in `(after, committed]`,
+    /// The seals of batches ending in `(after, committed]`,
     /// ascending, at most `max`; `Trimmed` below the retained base,
     /// `Punctured` once dropped.
     fn seals_after<'a>(
@@ -230,7 +230,7 @@ impl MemoryLog {
         })
     }
 
-    /// HEADS-v1 H9: the seal of the batch holding `at`.
+    /// The seal of the batch holding `at`.
     fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {
         Box::pin(async move {
             self.scoped_segment(segment)?;

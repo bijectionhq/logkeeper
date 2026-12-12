@@ -20,7 +20,7 @@ pub(crate) struct TestWriter {
     segment: SegmentId,
     chain: Digest32,
     last: Lsn,
-    /// HEADS-v1: the last batch's `previous_last` and `previous` (the
+    /// The last batch's `previous_last` and `previous` (the
     /// empty beacon's `base - 1` and `chain_base` before any batch).
     previous_last: Lsn,
     previous: Digest32,
@@ -278,7 +278,7 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     assert_eq!(k1.step(&w, 2_000, 0, req).0, SegReply::Refused(SegRefusal::Expired));
 }
 
-/// SCALE-v1.1 S7: a draining keeper refuses a new segment's genesis
+/// A draining keeper refuses a new segment's genesis
 /// `Draining` with no event (definite: nothing created), answers a retried
 /// genesis of a segment it already holds `Created`, and keeps serving
 /// appends to it; leaving draining takes new segments again.
@@ -303,7 +303,7 @@ fn a_draining_keeper_refuses_new_segments_and_serves_its_own() {
     assert_eq!(k1.step(&caller(2, "p1"), 0, 0, SegRequest::Genesis { genesis: fresh }).0, SegReply::Created);
 }
 
-/// HEADS-v1 H2: a keeper that holds its chain at a seal's `previous_last`
+/// A keeper that holds its chain at a seal's `previous_last`
 /// refuses a different `previous` definitely (`Equivocated`, with its own
 /// seal as evidence, nothing stored) on Append, Beacon and Repair; a
 /// lagging keeper that does not hold it answers its state (not yet).
@@ -392,7 +392,7 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
     assert_eq!(state.tip, Some(seal2));
 }
 
-/// HEADS-v1 H2, H7: a keeper can refuse a beacon from its records even
+/// A keeper can refuse a beacon from its records even
 /// when no held seal signs the chain at the disputed position.
 #[test]
 fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
@@ -427,7 +427,7 @@ fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
     assert_eq!(k1.state(id).unwrap(), before);
 }
 
-/// HEADS-v1 H1 (RTDB P29): base -> A@1, A -> B@2, then B@2 re-signed with
+/// RTDB P29: base -> A@1, A -> B@2, then B@2 re-signed with
 /// `previous = base`. A keeper holding B@2 refuses it definitely, as a
 /// Beacon or as a duplicate Append, with the original B@2 as evidence
 /// (`law::reseal_admission`; the two seals equivocate), and stores nothing.
@@ -502,7 +502,7 @@ fn a_reseal_with_another_previous_is_equivocation() {
     ));
 }
 
-/// HEADS-v1 H1 (PROOF-TASKS `HEADS-H8-reseal-keeps-previous`): a duplicate
+/// Proof task `HEADS-H8-reseal-keeps-previous`: a duplicate
 /// Append of a held batch, with the original `previous_last` and `previous`
 /// but a valid signature over another `chain`, is refused with the held
 /// seal as evidence before any other check, as Beacon; nothing is noted.

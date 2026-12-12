@@ -9,7 +9,7 @@
 //! - [`MemoryKeepers`]: in-process Logkeeper keepers (real `Segments` state
 //!   machines) behind a [`MemoryPort`], with scripted faults.
 //! - counting decorators for cost tests ([`CountingPort`],
-//!   [`CountingRegisters`], [`CountingSegmentKeys`]), SCALE-v1 S5;
+//!   [`CountingRegisters`], [`CountingSegmentKeys`]);
 //! - [`FaultLog`]: a decorator over any log that fails chosen calls once
 //!   each ([`LogCall`]), writers it hands out included.
 //! - [`fuzzing`]: the keeper request-path harness of the cargo-fuzz target.

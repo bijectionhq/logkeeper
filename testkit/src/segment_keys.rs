@@ -2,7 +2,7 @@
 //! and of tests that run the Logkeeper log without a real key home.
 //!
 //! Keys are held per database, as the key home lays them out
-//! (`keys/<domain>/db/<db>/seg/<segment>`, SCALE-v1 S4). [`MemorySegmentKeys`]
+//! (`keys/<domain>/db/<db>/seg/<segment>`). [`MemorySegmentKeys`]
 //! counts what its listings visit, so a test can assert that listing one
 //! database never touches another's keys.
 

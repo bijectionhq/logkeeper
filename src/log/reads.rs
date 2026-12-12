@@ -717,7 +717,7 @@ impl SegmentReader {
         }
     }
 
-    /// The highest committed position of `segment` for HEADS-v1 seal reads:
+    /// The highest committed position of `segment` for seal reads:
     /// its recorded end once sealed, else the quorum's `commit` (at most
     /// the end any fence recovers, so committed for a fenced segment too).
     async fn committed_bound(&self, segment: &SegmentRef) -> ReadResult<Lsn> {

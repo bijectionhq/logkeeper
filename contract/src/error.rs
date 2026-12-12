@@ -135,10 +135,9 @@ pub enum Refusal {
     Uncommitted {
         commit: Lsn,
     },
-    /// HEADS-v1, "Equivocation reaches the writer": from `append`, every
-    /// member refused the batch, so none stored it from this call, and some
-    /// answered `Equivocated`: another holder of the segment writer key
-    /// signed a seal that disagrees with `sent`, the seal this writer sent.
+    /// Every member refused the append, so none stored its batch. A member
+    /// reported `Equivocated` because another holder of the segment writer
+    /// key signed a seal that disagrees with `sent`.
     /// `held` is a keeper's evidence, kept only if it verifies under the
     /// segment key and `held.equivocates(&sent)`; `None` when no member gave
     /// such a seal (trimmed). The positions may already hold the other key
@@ -187,9 +186,8 @@ pub enum UnknownCause {
     /// A keeper act (fence, genesis, trim, keeper drop) was sent and reached
     /// no quorum.
     Keepers,
-    /// HEADS-v1, "Equivocation reaches the writer": an append was sent, no
-    /// quorum acknowledged it, some member answered `Equivocated` and another
-    /// accepted or never answered, so it may hold the batch. `held` and
+    /// No quorum acknowledged the append. A member answered `Equivocated`,
+    /// and another accepted or never answered, so it may hold the batch. `held` and
     /// `sent` as in [`Refusal::Equivocated`]. The writer is compromised as
     /// there: its later appends refuse `Fenced`. Whether the batch landed is
     /// told as for [`UnknownCause::Append`] (a reseal recovers `E`).

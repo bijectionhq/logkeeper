@@ -970,7 +970,7 @@ fn batch_seal_payload_and_signature_match_known_answer() {
     }
 }
 
-/// HEADS-v1 H1, H7: the seal is 184 bytes, round-trips, links onto the seal
+/// The seal is 184 bytes, round-trips, links onto the seal
 /// of the batch before it, and two seals of one writer key that disagree
 /// about a position equivocate, decided from the two seals alone.
 #[test]
@@ -1090,7 +1090,7 @@ fn seal_chain_links_and_a_forged_chain_equivocates() {
     assert!(!off_chain.links_onto(&first));
 }
 
-/// HEADS-v1 H1 (RTDB P29): a re-signature of a batch end keeps its
+/// RTDB P29: a re-signature of a batch end keeps its
 /// `previous_last` and `previous`. Batches base -> A@12 and A -> B@13; B@13
 /// re-signed over the base (`previous_last` 10, `previous = chain_base`)
 /// reaches 13 with the right chain but is not a re-signature of B: it

@@ -24,7 +24,7 @@ async fn the_last_commit_retries_then_an_idle_writer_can_be_fenced() {
     assert!(other.fence(&segment).await.is_ok());
 }
 
-/// W (SPEC r4 §2.3, the writer rule): a node appends nothing to a segment
+/// Writer rule: a node appends nothing to a segment
 /// before it observed its own head CAS naming it succeed. A CAS loser and a
 /// reader of the head are refused locally, and no keeper hears of it.
 #[tokio::test(start_paused = true)]

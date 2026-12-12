@@ -156,7 +156,7 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
         ref batch_seal,
     } = cp.evidence
     {
-        // HEADS-v1: the one batch `(0, 2]`, after `chain_base`.
+        // The one batch `(0, 2]`, after `chain_base`.
         assert_eq!(batch_seal.previous_last, Lsn(0));
         assert_eq!(batch_seal.previous, logkeeper_contract::chain_base(seg.id));
         let payload = BatchSeal::payload(
@@ -413,9 +413,8 @@ async fn log_version<L: HeadReads + ?Sized>(log: &L, db: &DbRef) -> HeadVersion 
     log.head(db).await.unwrap().unwrap().version
 }
 
-/// HEADS-v1, "Equivocation reaches the writer": a forged re-sign of the
-/// writer's next batch end (another holder of its key got to every member
-/// first) makes every member refuse the writer's seal. Nothing of the call
+/// Another key holder's forged seal for the writer's next batch reaches
+/// every member first. Every member then refuses the writer's seal. Nothing of the call
 /// is stored, so the failure is definite, and it carries the evidence: a
 /// held seal that equivocates with the one sent. The writer's capability is
 /// compromised: every later append refuses `Fenced` before sending, and it

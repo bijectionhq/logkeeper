@@ -1,5 +1,4 @@
-//! Histories of the r4 log and their check (SPEC r4 §7): the export a
-//! simulation or a test writes, and what `contract/replay` reads back.
+//! Log histories exported by simulations and tests and read by `contract/replay`.
 //!
 //! A history is a list of [`Call`]s, each with the logical times it was
 //! invoked and returned at (one clock for the whole history) and its
@@ -50,7 +49,7 @@ pub enum Op {
         at: Lsn,
         count: u64,
     },
-    /// A fresh read (SPEC r4 §4.1).
+    /// A fresh read.
     Fresh,
 }
 

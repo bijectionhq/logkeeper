@@ -14,7 +14,7 @@
 //!   certificate, drop, roll, masking binding, witness inliers);
 //! - `head`: the seal table (API-v1 §3): which transition a `seal` carries
 //!   out, [`transition`];
-//! - `scale`: SCALE-v1's bounded-cost decisions (rendezvous rank, placement
+//! - `scale`: bounded-cost decisions (rendezvous rank, placement
 //!   choice, witness reuse).
 //!
 //! The modules are private and re-exported whole here, so a caller names

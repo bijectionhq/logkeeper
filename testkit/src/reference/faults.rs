@@ -111,8 +111,7 @@ impl MemoryLogWorld {
         self.hooks.degraded.insert(segment);
     }
 
-    /// HEADS-v1, "Equivocation reaches the writer": a second holder of
-    /// `segment`'s writer key got there first. The writer's next append of
+    /// A second holder of `segment`'s writer key got there first. The next append of
     /// at least two records finds every member already holding the same
     /// records under the impostor's seals, split after the first record
     /// (`(at - 1, at]` and `(at, last]`), and is refused

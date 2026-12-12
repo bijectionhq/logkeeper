@@ -51,7 +51,7 @@ impl Segment {
         logkeeper_contract::chain_fold(logkeeper_contract::chain_base(id), &self.records[..count.min(self.records.len())])
     }
 
-    /// HEADS-v1 H1: the start of the batch ending at `last`: the batch end
+    /// The start of the batch ending at `last`: the batch end
     /// before it, else `base - 1`.
     pub(super) fn previous_last(&self, last: Lsn) -> Lsn {
         self.batch_ends
@@ -61,7 +61,7 @@ impl Segment {
             .unwrap_or(Lsn(self.genesis.base.0 - 1))
     }
 
-    /// HEADS-v1 H1: the writer's seal of the batch ending at `last` with
+    /// The writer's seal of the batch ending at `last` with
     /// `commit`, its span and `previous` from the batch ends.
     pub(super) fn seal_at(&self, id: SegmentId, last: Lsn, commit: Lsn) -> BatchSeal {
         let previous_last = self.previous_last(last);
@@ -77,7 +77,7 @@ impl Segment {
         )
     }
 
-    /// HEADS-v1 H8, H9: the end of the batch holding `at`, if one does.
+    /// The end of the batch holding `at`, if one does.
     pub(super) fn end_holding(&self, at: Lsn) -> Option<Lsn> {
         self.batch_ends
             .range(at..)

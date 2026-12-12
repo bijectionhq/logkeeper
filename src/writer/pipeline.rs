@@ -452,10 +452,8 @@ pub(super) fn member_answer(answer: &Answer, last: Lsn) -> law::MemberAnswer {
         Ok(SegReply::Refused(SegRefusal::Fenced)) => law::MemberAnswer::Fenced,
         Ok(SegReply::Refused(SegRefusal::NotFound)) => law::MemberAnswer::NotFound,
         Ok(SegReply::Refused(SegRefusal::Expired)) => law::MemberAnswer::Expired,
-        // HEADS-v1, "Equivocation reaches the writer": another holder of the
-        // writer key signed a disagreeing seal. The writer breaks as if
-        // fenced (its capability is compromised: later sends refuse
-        // `Fenced`); `WriterCore::classify` reports the equivocation itself.
+        // A conflicting seal compromises the writer key. Later appends
+        // refuse `Fenced`. `WriterCore::classify` reports the equivocation.
         Ok(SegReply::Refused(SegRefusal::Equivocated { .. })) => law::MemberAnswer::Fenced,
         _ => law::MemberAnswer::Other,
     }

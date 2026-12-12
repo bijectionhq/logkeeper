@@ -25,7 +25,7 @@
 //! | W append outcome | [`append_outcome`], [`append_equivocation`] |
 //! | W3 `K_S` at genesis | [`genesis_step`], [`after_cas`], [`orphan_deletable`], [`listed_orphan_deletable`] |
 //! | T witness time | [`witness_time`] |
-//! | H HEADS-v1 seal chain | [`previous_admission`], [`previous_held`], [`seal_span_valid`], [`seal_holds`], [`seal_link`], [`seals_equivocate`] |
+//! | H Seal chain | [`previous_admission`], [`previous_held`], [`seal_span_valid`], [`seal_holds`], [`seal_link`], [`seals_equivocate`] |
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -229,7 +229,7 @@ pub fn repair_keeps(
     }
 }
 
-// ---- H: HEADS-v1 seal hash chain -----------------------------------------
+// ---- H: Seal hash chain --------------------------------------------------
 
 /// A keeper's decision about a seal's `previous` (the chain
 /// digest it names at the batch's `at - 1`).
@@ -755,8 +755,8 @@ pub fn append_outcome(sent: bool, any_held: bool, any_fenced: bool, any_expired:
 }
 
 /// What a failed append's caller learns when a member answered
-/// `Equivocated` (HEADS-v1, "Equivocation reaches the writer"). The
-/// companion of [`append_outcome`], which it leaves unchanged.
+/// `Equivocated`. [`append_outcome`] separately determines whether the append
+/// definitely failed or has an unknown outcome.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub enum EquivocationReport {

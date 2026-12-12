@@ -178,9 +178,8 @@ async fn the_log_conforms_under_equivocation() {
     .await;
 }
 
-/// HEADS-v1, "Equivocation reaches the writer": one member holds the batch
-/// under another key holder's seals and refuses the writer's seal
-/// `Equivocated`, another accepts it, and the third never answers. No
+/// One member holds the batch under another key holder's seals and answers
+/// `Equivocated`. Another accepts the writer's seal and the third never answers. No
 /// quorum, and a member may hold the batch, so the outcome cannot be
 /// definite: `Unknown(UnknownCause::Equivocated { held, sent })`, the
 /// evidence verifying and equivocating with the sent seal. The writer is
@@ -228,9 +227,8 @@ async fn one_member_equivocating_and_one_accepting_is_unknown_equivocated() {
     world.assert_none_above(&segment, Lsn(3));
 }
 
-/// HEADS-v1, "Equivocation reaches the writer": every member holds the
-/// batch under another key holder's seals, so every member refuses the
-/// writer's seal and none stored anything of this call:
+/// Every member holds the batch under another key holder's seals, so every
+/// member refuses the writer's seal and none stored anything of this call:
 /// `Definite(Equivocated { held: Some(_), sent })`. Later appends refuse
 /// `Fenced` before sending, whatever their position.
 #[tokio::test(start_paused = true)]
@@ -282,8 +280,8 @@ async fn every_member_equivocating_is_definite_and_later_appends_refuse() {
     world.assert_none_above(&segment, Lsn(3));
 }
 
-/// HEADS-v1, "Equivocation reaches the writer": a quorum acknowledges the
-/// batch and one member answers `Equivocated`. The append landed, so it
+/// A quorum acknowledges the batch and one member answers `Equivocated`.
+/// The append landed, so it
 /// succeeds, but the writer is compromised all the same: its next append
 /// refuses `Fenced` before sending.
 #[tokio::test(start_paused = true)]

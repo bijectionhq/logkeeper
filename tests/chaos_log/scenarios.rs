@@ -156,8 +156,8 @@ pub(super) async fn run_seed_async(seed: u64) -> LocalCounts {
     let root_seq: u64 = 0;
     let forked_child_checked = false;
     let parked_once = false;
-    // HEADS-v1 (H-a, H-b, H-c): their own generator, so the scenario each
-    // seed drew before them is unchanged.
+    // Draw seal scenarios from a separate generator so each seed preserves
+    // the other scenarios.
     let hrng = Rng::new(seed ^ 0x4845_4144_535f_7631);
     let seal_ledger = SealLedger::default();
 

@@ -1,5 +1,5 @@
-//! Counting decorators for cost tests (SCALE-v1 S5): each wraps one of the
-//! client's ports and counts the requests that pass through it by kind,
+//! Counting decorators for cost tests. Each wraps a client port and
+//! counts requests by kind,
 //! changing nothing else. `tests/scale.rs` runs one workload over cells of
 //! different sizes and compares the counts per operation.
 //!

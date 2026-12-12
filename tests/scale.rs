@@ -1,9 +1,8 @@
-//! SCALE-v1 S5 and v1.1 (`docs/endgame/SCALE-v1.md`): every operation's
-//! cost is constant in the size of the cell. One workload runs on a cell of
-//! 10 and of 1,000 keepers, and on a cell holding 10 and 10,000 other
+//! Operation costs stay constant as the cell grows. The workload runs with
+//! 10 and 1,000 keepers, and with keys from 10 and 10,000 other
 //! databases' keys, through counting ports (testkit `CountingPort`,
-//! `CountingRegisters`, `CountingSegmentKeys`); each row of
-//! the S5 table is asserted equal across sizes, or within its stated bound.
+//! `CountingRegisters`, `CountingSegmentKeys`); each count is asserted
+//! equal across sizes or within the bound below.
 //! The hint layer alone also runs at 100,000 simulated keepers.
 //!
 //! | Operation | Bound |
@@ -703,7 +702,7 @@ async fn hint_cell(keepers: u128) -> Arc<CountingRegisters> {
     CountingRegisters::new(store)
 }
 
-/// SCALE-v1.1 S6 and S8: 10, 1,000 and 100,000 simulated keepers. Every
+/// 10, 1,000 and 100,000 simulated keepers. Every
 /// summary holds at most 64 members; a refresh only GETs (no listing); once
 /// the node's depths are cached, a refresh is exactly `NODE_BUCKETS` GETs per
 /// zone, equal across the three sizes; placement still scores at most two
@@ -822,7 +821,7 @@ impl Objects for SplitMidRefresh {
     }
 }
 
-/// SCALE-v1.1 S6: a split that lands in the middle of a refresh is
+/// A split that lands in the middle of a refresh is
 /// followed. The node read zone `z0`'s root leaf; before it reads `z1` and
 /// `z2`, keepers join and split their roots; the node finds `Split` at its
 /// cached root, descends, and reads members of the right zone only, each

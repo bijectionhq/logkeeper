@@ -1,4 +1,4 @@
-//! Orphan `K_S` collection (KS-ORPHAN-v1, SCALE-v1 S4): after a winning Hot
+//! Orphan `K_S` collection: after a winning Hot
 //! CAS the writer lists its database's key prefix
 //! (`keys/<domain>/db/<db>/seg/`) and deletes a key only if no head, root or
 //! checkpoint names its segment and the head version it recorded (the version
@@ -341,7 +341,7 @@ async fn an_orphan_named_by_a_checkpoint_or_root_is_kept() {
     );
 }
 
-/// SCALE-v1 S4: orphan collection lists its own database's prefix only. A
+/// Orphan collection lists its own database's prefix only. A
 /// cell holding many keys of other databases costs the seal nothing more.
 #[tokio::test(start_paused = true)]
 async fn orphan_listing_touches_only_that_databases_prefix() {

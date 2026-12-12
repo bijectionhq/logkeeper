@@ -1,5 +1,5 @@
-//! HEADS-v1 (`docs/endgame/HEADS-v1.md`): the writer seals of a segment form
-//! a hash chain (`previous_last`, `previous`), and the seal reads
+//! A segment's writer seals form a hash chain (`previous_last`,
+//! `previous`). The seal reads
 //! (`latest_seal`, `seals_after`, `seal_holding`, `committed_seal_holding`) answer from it.
 
 use std::sync::Arc;

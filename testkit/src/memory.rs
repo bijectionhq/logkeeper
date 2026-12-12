@@ -297,7 +297,7 @@ impl MemoryKeepers {
         }
     }
 
-    /// SCALE-v1.1 S7: puts `keeper` into (or out of) draining: it refuses
+    /// Puts `keeper` into (or out of) draining: it refuses
     /// a new segment's genesis `SegRefusal::Draining` and serves the
     /// segments it holds. A restart keeps the flag only if set again.
     pub fn drain(&self, keeper: KeeperId, draining: bool) {
@@ -331,8 +331,8 @@ impl MemoryKeepers {
         self.0.faults.lock().skew.insert(keeper, us);
     }
 
-    /// HEADS-v1, "Equivocation reaches the writer": a second holder of
-    /// `segment`'s test-owned signer forges seals on each of `keepers`. The next Append
+    /// A second holder of `segment`'s test-owned signer forges seals on each
+    /// of `keepers`. The next Append
     /// of at least two records that reaches such a keeper is preceded there,
     /// once, by the same records under the impostor's seals, split after the
     /// first record: `(at - 1, at]` and `(at, last]`. The keeper then holds

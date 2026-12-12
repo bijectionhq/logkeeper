@@ -53,7 +53,7 @@ async fn appends_report_keeper_witnessed_time_and_skew_changes_nothing() {
 }
 
 /// `witness`: keeper-signed time with no database, no segment and no
-/// write. It asks `QUORUM + 1` zones, one keeper each (SCALE-v1 S3), needs a
+/// write. It asks `QUORUM + 1` zones, one keeper each, needs a
 /// quorum of distinct zones, and keepers refuse a caller of another cell.
 #[tokio::test(start_paused = true)]
 async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing() {

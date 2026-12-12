@@ -1,8 +1,6 @@
-//! SCALE-v1's and v1.1's rules (`docs/endgame/SCALE-v1.md`): the decisions that keep
-//! every operation's cost constant in the size of the cell, as pure
-//! functions over scalars. The hashes they rank by (SHA-256 of a node, zone,
-//! bucket, nonce or keeper) reach them as the `u64` scores the caller
-//! computed.
+//! Placement, hint lookup, keeper admission and witness reuse have costs
+//! independent of cell size. These laws are pure functions over scalars.
+//! Callers supply the hash-derived scores as `u64` values.
 //!
 //! | Law | Function |
 //! | --- | --- |

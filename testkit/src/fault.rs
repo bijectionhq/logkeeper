@@ -311,7 +311,7 @@ impl<L: SegmentReads> SegmentReads for FaultLog<L> {
         })
     }
 
-    /// HEADS-v1: faulted as [`LogCall::Query`] (one query round).
+    /// Faulted as [`LogCall::Query`] (one query round).
     fn latest_seal<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>> {
         let fault = self.faults.take_refusal(LogCall::Query);
         Box::pin(async move {
@@ -322,7 +322,7 @@ impl<L: SegmentReads> SegmentReads for FaultLog<L> {
         })
     }
 
-    /// HEADS-v1: faulted as [`LogCall::Read`] (one keeper read).
+    /// Faulted as [`LogCall::Read`] (one keeper read).
     fn seals_after<'a>(
         &'a self,
         segment: &'a SegmentRef,
@@ -338,7 +338,7 @@ impl<L: SegmentReads> SegmentReads for FaultLog<L> {
         })
     }
 
-    /// HEADS-v1: faulted as [`LogCall::Read`] (one keeper read).
+    /// Faulted as [`LogCall::Read`] (one keeper read).
     fn plain_batch<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<PlainBatch>> {
         let fault = self.faults.take_refusal(LogCall::Read);
         Box::pin(async move {
@@ -479,8 +479,7 @@ impl FaultWriter {
     }
 }
 
-/// Whether `error` reports equivocation (HEADS-v1, "Equivocation reaches
-/// the writer"), definite or not.
+/// Whether a definite or unknown outcome reports equivocation.
 fn equivocation(error: &WriteError) -> bool {
     matches!(
         error,
@@ -801,9 +800,8 @@ mod tests {
         });
     }
 
-    /// HEADS-v1, "Equivocation reaches the writer": an injected append
-    /// fault that reports equivocation compromises the writer, definite or
-    /// unknown: later appends are `Definite(Fenced)` before reaching the
+    /// An injected equivocation compromises the writer whether the append
+    /// outcome is definite or unknown: later appends are `Definite(Fenced)` before reaching the
     /// inner log, and the writer needs a reseal.
     #[test]
     fn an_equivocation_fault_compromises_the_writer() {

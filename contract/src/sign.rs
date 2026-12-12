@@ -40,7 +40,7 @@ impl SignKind {
     /// The unique NUL-terminated context prefix `"logkeeper/<kind>/v<n>\0"`.
     pub const fn context(self) -> &'static [u8] {
         match self {
-            // HEADS-v1: batch/v3 signs the ciphertext chain and plaintext root.
+            // Batch signing binds the ciphertext chain and plaintext root.
             Self::Batch => b"logkeeper/batch/v3\0",
             Self::Checkpoint => b"logkeeper/checkpoint/v1\0",
             Self::Fenced => b"logkeeper/fenced/v1\0",

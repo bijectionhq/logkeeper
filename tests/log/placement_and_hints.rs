@@ -7,7 +7,7 @@ use logkeeper_testkit::MemoryKeepers;
 
 use super::support::{Q, World, hot_parts, rec};
 
-/// SPEC r4 §5.4: members come from self-advertised hints by rendezvous
+/// Members come from self-advertised hints by rendezvous
 /// hashing, one per zone; a stale hint naming a dead keeper costs a failed
 /// genesis and a fall-over to its zone's next candidate.
 #[tokio::test]
@@ -88,9 +88,8 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     );
 }
 
-/// SCALE-v1 S1, the design partner's condition: a stale bucket `_members`
-/// summary still lists withdrawn keepers (stopped, their entries not yet past
-/// TTL). Placement may pick one; its genesis is refused (unreachable), the
+/// A stale bucket `_members` summary still lists withdrawn keepers whose
+/// entries remain within their TTL. Placement may pick one; its genesis is refused (unreachable), the
 /// keeper is excluded, the next candidate of its zone is chosen, and the
 /// head is installed only on three live members.
 #[tokio::test]
@@ -287,7 +286,7 @@ async fn a_zone_loss_reseals_every_affected_segment() {
     }
 }
 
-/// SCALE-v1.1 S7: a keeper whose hint says `Draining` is never chosen, so
+/// A keeper whose hint says `Draining` is never chosen, so
 /// never installed, though it is live and answers.
 #[tokio::test]
 async fn a_draining_keeper_is_never_installed() {
@@ -344,7 +343,7 @@ async fn a_draining_keeper_is_never_installed() {
     }
 }
 
-/// SCALE-v1.1 S7: a stale summary still says `Active` for a keeper that is
+/// A stale summary still says `Active` for a keeper that is
 /// now draining. Placement may pick it; its genesis is refused `Draining`
 /// (definite: it holds nothing), the keeper is excluded, the round retries
 /// on another keeper of its zone, and the head is installed only on three

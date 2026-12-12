@@ -161,9 +161,8 @@ impl WriterCore {
     /// `Fenced` with a member that may hold the batch included. Either way
     /// the writer is marked for reseal.
     ///
-    /// HEADS-v1, "Equivocation reaches the writer": a member that answers
-    /// `Equivocated` stored nothing of this request. If no member can hold
-    /// the batch the failure is the definite
+    /// A member that answers `Equivocated` stored nothing from this request.
+    /// If no member can hold the batch, the failure is the definite
     /// `Refusal::Equivocated { held, sent }`, else
     /// `Unknown(UnknownCause::Equivocated { held, sent })`
     /// (`law::append_equivocation`): `sent` is this batch's seal, `held` a

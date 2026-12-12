@@ -10,7 +10,7 @@ use super::support::{Q, World, cell, hot, hot_parts, key, members, pool, rec, wa
 
 const EXPIRY: Duration = Duration::from_secs(60);
 
-/// Keeper expiry (SPEC r4 §5.5): a waker wins its CAS and never appends;
+/// Keeper expiry: a waker wins its CAS and never appends;
 /// its keepers expire the empty segment to tombstones. Its first append is
 /// refused like a fence, it self-seals onto a fresh segment, and commits.
 #[tokio::test(start_paused = true)]

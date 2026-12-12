@@ -21,9 +21,9 @@
 //!   `RootBasis::Reroot { prev, leaves }`, and `RootBasis::Lost` with
 //!   `durable` equal to the birth basis (`Empty` or `Fork`) for never-flushed
 //!   databases.
-//! - (e) Writer seals (HEADS-v1): clients read seals mid-run and after healing,
+//! - (e) Writer seals: clients read seals mid-run and after healing,
 //!   and a rogue holder of a writer key sends equivocating seals to keepers.
-//! - (f) Keeper hints (SCALE-v1, v1.1): a second, hint-placed cell with
+//! - (f) Keeper hints: a second, hint-placed cell with
 //!   keepers joining, withdrawing, draining, crashing and splitting buckets.
 //!
 //! Invariants asserted on every seed:
@@ -45,7 +45,7 @@
 //!    linearizable `1, 2, ...` version sequence; strong read-after-write GETs).
 //! 9. One data key per `K_S` (KEYREUSE-v1): every data key handed to the key
 //!    home names one segment only, so an orphan `K_S` decrypts nothing.
-//! 10. (H-a) Seal chain (HEADS-v1 H3, H4, H7, H9): every writer seal a client is
+//! 10. (H-a) Seal chain: every writer seal a client is
 //!     handed (`latest_seal`, `seals_after`, `seal_holding`,
 //!     `Writer::committed_seal_holding`, a `Committed` checkpoint's seal)
 //!     verifies under its segment's writer key with a valid span, consecutive
@@ -53,17 +53,17 @@
 //!     for one segment, nor one of them and an acknowledged batch, equivocate
 //!     (`BatchSeal::equivocates`); none of those reads answers `Corrupted`. Only
 //!     a segment whose equivocation was injected on purpose (H-b) is exempt.
-//! 11. (H-b) Equivocation is refused (HEADS-v1 H1, H2): on one seed in three a
+//! 11. (H-b) Equivocation is refused: on one seed in three a
 //!     misbehaving holder of a segment writer key, on a raw `KeeperPort`,
 //!     re-signs a held batch end with another `previous`, `previous_last` or
 //!     `chain`, or appends a batch whose `previous` forks the chain; every keeper
 //!     holding the batch refuses it `Equivocated { held: Some(_) }`, the evidence
 //!     and the forged seal equivocate, and no keeper's state or WAL changes.
-//! 12. (H-c) Exact-batch anchoring (HEADS-v1 H6, H8, H9): at random committed
+//! 12. (H-c) Exact-batch anchoring: at random committed
 //!     positions `T` above the trim base, `Writer::committed_seal_holding(T)`,
 //!     `seal_holding(T)` and `seals_after(T - 1, 1)` name the exact acknowledged
 //!     batch holding `T` (`previous_last`, `last`, `previous`, `chain`).
-//! 13. (S-a) Placement under hint churn (SCALE-v1.1 S6, S7): in a second cell
+//! 13. (S-a) Placement under hint churn: in a second cell
 //!     whose keepers join, withdraw, drain (advertised, or behind a stale
 //!     `Active` summary), crash and restart between placements, with more than
 //!     `MAX_BUCKET_MEMBERS` keepers per zone on one seed in eight so buckets
@@ -71,7 +71,7 @@
 //!     none the node read `Draining` is chosen, a quorum of members holds it,
 //!     and every member of every placed segment whose hint is live resolves
 //!     through a fresh `MemberLookup` (a node that never sampled its bucket).
-//! 14. (S-b) Per-operation cost (SCALE-v1 S5), counted by testkit `CountingPort`
+//! 14. (S-b) Per-operation cost, counted by testkit `CountingPort`
 //!     and `CountingRegisters`: a hint refresh only GETs (zero LISTs or writes), at
 //!     most `NODE_BUCKETS × zones × MAX_BUCKET_READS` after churn and exactly
 //!     `NODE_BUCKETS × zones` when repeated, with at most `NODE_BUCKETS ×
@@ -1111,7 +1111,7 @@ fn snapshot_keeper_wals(
     }
 }
 
-// ---- HEADS-v1 seals: ledger and checks (H-a, H-b, H-c) ----------------------
+// ---- Writer seals: ledger and checks (H-a, H-b, H-c) ----------------------
 
 /// One batch an honest writer of this seed had acknowledged by a quorum:
 /// `(previous_last, last]` (its `last` is the ledger's key) and the chain
@@ -1125,7 +1125,7 @@ struct TruthBatch {
 /// The most distinct seals kept per segment for the pairwise H-a check.
 const MAX_OBSERVED_SEALS: usize = 512;
 
-/// HEADS-v1 ground truth (the acknowledged batches) and every distinct writer
+/// Seal chain ground truth (the acknowledged batches) and every distinct writer
 /// seal a client was handed, by segment.
 #[derive(Default)]
 struct SealLedger {
@@ -1656,7 +1656,7 @@ async fn inject_equivocation(
     }
 }
 
-// ---- SCALE-v1 and v1.1 under hint churn (S-a, S-b) --------------------------
+// ---- Placement and cost under hint churn (S-a, S-b) --------------------------
 
 /// S-b: one witness round sent at most `2 × (QUORUM + 1)` requests (S3: one
 /// keeper per sampled zone, a second if the first fails).
