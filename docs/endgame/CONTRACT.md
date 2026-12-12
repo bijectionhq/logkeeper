@@ -4,7 +4,12 @@ The [specification](SPEC.md) states the storage laws and guarantees.
 Decoders require the active formats in [§8](#8-format--wire-versions-hard-cutover).
 
 - **Contract crate:** `logkeeper-contract` (every item at the root: `logkeeper_contract::X`)
-- **Key home crate:** `keyhome` (`keyhome::SegmentKeys`, lineage keys, keyrings, custody groups)
+- **Key custody:** Logkeeper's [`keyhome`](../../keyhome/README.md) provides
+  two-bucket storage. The primary decides conditional writes and the secondary
+  must hold the decided revision or a later one before success is returned.
+  `keyhome::SegmentKeys` manages per-segment log data keys under pool KEKs.
+  RTDB's `keys` crate owns publication keyrings, page keys, lineage keys, and
+  custody groups.
 - **Implementation:** `logkeeper::Log` (reference: `logkeeper_testkit::MemoryLog`)
 
 ---

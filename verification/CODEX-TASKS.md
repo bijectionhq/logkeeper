@@ -112,6 +112,10 @@ done-when:
 
 ## G4 keyhome: give `LineageSecrets` one home, and split `Keyring`
 status: landed b0c58464
+
+Historical checklist for Logkeeper at `b0c58464`. See the
+[current key custody contract](../docs/endgame/CONTRACT.md) for ownership.
+
 files: `keyhome/src/lineage.rs`, `keyhome/src/custody.rs`, `keyhome/src/keyring.rs`, `keyhome/src/lib.rs`
 today:
 - `LineageSecrets` has inherent methods in `lineage.rs:44` and `custody.rs:21`.
