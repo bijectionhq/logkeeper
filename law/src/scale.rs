@@ -233,11 +233,13 @@ pub fn witness_reuse(
 
 /// S6: the width of the hint hash `h(keeper)` (and of a node's target
 /// `h(node, zone, i)`) in bits: no bucket is deeper.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const HINT_HASH_BITS: u32 = 64;
 
 /// S6: the most bucket reads one walk makes ([`bucket_walk`]): the first
 /// read, then at most `HINT_HASH_BITS` ascents and `HINT_HASH_BITS + 1`
 /// descents.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_BUCKET_READS: u32 = 2 * HINT_HASH_BITS + 2;
 
 /// S6 member lookup: the most GETs one zone's lookup of a keeper's hint
@@ -245,6 +247,7 @@ pub const MAX_BUCKET_READS: u32 = 2 * HINT_HASH_BITS + 2;
 /// at the zone's cached depth ([`bucket_prefix`] of `h(keeper)`), one GET,
 /// the steady state; failing that, the walk to `h(keeper)`'s leaf from that
 /// depth ([`bucket_walk`]), whose summary holds the hint.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MEMBER_LOOKUP_READS: u32 = 1 + MAX_BUCKET_READS;
 
 /// S6 member lookup: the bucket depth the direct GET of a keeper's hint

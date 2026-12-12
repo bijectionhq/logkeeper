@@ -893,11 +893,13 @@ fn rendezvous_walk_is_a_ranking(scores: &[u64], mut taken: Vec<bool>, passes: us
     broadcast use vstd::set_lib::range_set_properties;
     broadcast use vstd::set::group_set_lemmas;
 
+    let score_count = scores.len();
     let mut ranked = Vec::<usize>::new();
     let ghost mut free = Set::range(0, scores@.len() as int);
     while ranked.len() < passes
         invariant
             ranked@.len() <= passes <= scores@.len(),
+            scores@.len() == score_count,
             taken@.len() == scores@.len(),
             free.len() + ranked@.len() == scores@.len(),
             forall|j: int| #[trigger] free.contains(j)
@@ -946,17 +948,22 @@ fn rendezvous_walk_is_a_ranking(scores: &[u64], mut taken: Vec<bool>, passes: us
                 } else {
                     assert(taken@[j] == prior_taken[j]);
                     assert(prior_taken[j] == prior.contains(j as usize));
+                    assert(0 <= j <= usize::MAX);
+                    assert((j as usize) as int == j);
                     if prior.contains(j as usize) {
                         let i = choose|i: int| 0 <= i < prior.len() && prior[i] == j as usize;
                         assert(ranked@[i] == prior[i]);
                     }
                     if ranked@.contains(j as usize) {
                         let i = choose|i: int| 0 <= i < ranked@.len() && ranked@[i] == j as usize;
-                        assert(i < prior.len()) by {
-                            if i == prior.len() {
-                                assert(ranked@[i] == winner);
-                            }
-                        };
+                        assert(i <= prior.len());
+                        if i == prior.len() {
+                            assert(ranked@[i] == winner);
+                            assert(j as usize == winner);
+                            assert(j == winner as int);
+                            assert(false);
+                        }
+                        assert(i < prior.len());
                         assert(prior[i] == j as usize);
                     }
                 }
@@ -974,16 +981,21 @@ fn rendezvous_walk_is_a_ranking(scores: &[u64], mut taken: Vec<bool>, passes: us
             };
             assert forall|i: int, j: int| 0 <= i < ranked@.len() && 0 <= j < scores@.len() && !taken@[j]
                 implies #[trigger] rendezvous_precedes(scores@, ranked@[i], j as usize) by {
+                assert(0 <= j <= usize::MAX);
+                assert((j as usize) as int == j);
                 assert(j != winner as int && !prior_taken[j]);
                 if i < prior.len() {
                     assert(ranked@[i] == prior[i]);
                     assert(rendezvous_precedes(scores@, prior[i], j as usize));
                 } else {
+                    assert(i == prior.len());
                     assert(ranked@[i] == winner);
                     assert(scores@[j] <= scores@[winner as int]);
                     if j < winner as int {
                         assert(scores@[j] < scores@[winner as int]);
                     }
+                    assert(winner as int != j);
+                    assert(rendezvous_precedes(scores@, winner, j as usize));
                 }
             };
         }
@@ -1160,7 +1172,7 @@ proof fn choose_active(
         valid_placement_nominations(zones, nominations, zone_order),
     ensures
         forall|z: int| 0 <= z < zones.len() && !(#[trigger] zone_has_placeable_keeper(zones[z]))
-            ==> (nominations[z] is None) && !zone_order.contains(z as usize),
+            ==> (nominations[z] is None) && !zone_order.map_values(|zone: usize| zone as int).contains(z),
         match placement_members(nominations, zone_order) {
             None => true,
             Some(members) => forall|i: int| #![trigger members[i]]
@@ -1177,15 +1189,22 @@ proof fn choose_active(
     choose_one_per_zone(zones, nominations, zone_order);
 
     assert forall|z: int| 0 <= z < zones.len() && !(#[trigger] zone_has_placeable_keeper(zones[z]))
-        implies (nominations[z] is None) && !zone_order.contains(z as usize) by {
+        implies (nominations[z] is None) && !zone_order.map_values(|zone: usize| zone as int).contains(z) by {
         if let Some(nomination) = nominations[z] {
             assert(nomination.from_best_bucket(zones[z]));
             assert(zones[z][nomination.first as int].eligible());
+            assert(exists|i: int| 0 <= i < zones[z].len() && (#[trigger] zones[z][i]).eligible()) by {
+                let i = nomination.first as int;
+                assert(zones[z][i].eligible());
+            };
             assert(zone_has_placeable_keeper(zones[z]));
+            assert(false);
         }
         assert(nominations[z] is None);
-        if zone_order.contains(z as usize) {
-            let i = choose|i: int| 0 <= i < zone_order.len() && zone_order[i] == z as usize;
+        let numbered_zones = zone_order.map_values(|zone: usize| zone as int);
+        if numbered_zones.contains(z) {
+            let i = choose|i: int| 0 <= i < numbered_zones.len() && numbered_zones[i] == z;
+            assert(numbered_zones[i] == zone_order[i] as int);
             assert(nominations[zone_order[i] as int] is Some);
         }
     };
@@ -1340,7 +1359,9 @@ proof fn drift_increment_is_bounded(earlier: u64, later: u64, ppm: u64)
     lemma_mul_inequality(earlier as int, later as int, rate);
     lemma_div_is_ordered(first, last, scale);
 
-    lemma_mul_is_distributive_sub(later as int, earlier as int, rate);
+    lemma_mul_is_distributive_sub(rate, later as int, earlier as int);
+    lemma_mul_is_commutative(rate, later as int);
+    lemma_mul_is_commutative(rate, earlier as int);
     lemma_mul_inequality(rate, scale, delta);
     lemma_mul_is_commutative(rate, delta);
     lemma_mul_is_commutative(scale, delta);
@@ -1464,6 +1485,13 @@ spec fn count_witness_reply(
     }
 }
 
+#[verifier::opaque]
+spec fn covers_witness_zones(samples: Seq<WitnessSample>, picks: Seq<usize>, zone_index: int) -> bool {
+    forall|i: int| #![trigger samples[i]]
+        0 <= i < samples.len()
+        ==> picks.take(zone_index + 1).contains(samples[i].zone)
+}
+
 proof fn witness_join_keeps_distinct_answers(
     prior: Seq<WitnessSample>,
     reply: Option<WitnessSample>,
@@ -1482,10 +1510,7 @@ proof fn witness_join_keeps_distinct_answers(
     ensures
         count_witness_reply(prior, reply).len() <= zone_index + 1,
         distinct_witness_samples(count_witness_reply(prior, reply)),
-        forall|i: int| #![trigger count_witness_reply(prior, reply)[i]]
-            0 <= i < count_witness_reply(prior, reply).len()
-            ==> exists|j: int| 0 <= j <= zone_index
-                && (#[trigger] picks[j]) == count_witness_reply(prior, reply)[i].zone,
+        covers_witness_zones(count_witness_reply(prior, reply), picks, zone_index),
 {
     broadcast use vstd::seq::group_seq_lemmas;
     let next = count_witness_reply(prior, reply);
@@ -1512,20 +1537,25 @@ proof fn witness_join_keeps_distinct_answers(
         }
     }
     assert(next.len() <= prior.len() + 1);
-    assert forall|i: int| #![trigger next[i]]
-        0 <= i < next.len()
-        implies exists|j: int| 0 <= j <= zone_index && (#[trigger] picks[j]) == next[i].zone
-        by {
-        if i < prior.len() {
-            assert(next[i] == prior[i]);
-            let j = choose|j: int| 0 <= j < zone_index && picks[j] == prior[i].zone;
-            assert(0 <= j <= zone_index && picks[j] == next[i].zone);
-        } else {
-            assert(reply is Some);
-            assert(i == prior.len());
-            assert(next[i] == reply->0);
-            assert(picks[zone_index] == next[i].zone);
-        }
+    let covered = picks.take(zone_index + 1);
+    assert(covers_witness_zones(next, picks, zone_index)) by {
+        reveal(covers_witness_zones);
+        assert forall|i: int| 0 <= i < next.len()
+            implies #[trigger] covered.contains(next[i].zone) by {
+            let j = if i < prior.len() {
+                assert(next[i] == prior[i]);
+                choose|j: int| 0 <= j < zone_index && picks[j] == prior[i].zone
+            } else {
+                assert(reply is Some);
+                assert(i == prior.len());
+                assert(next[i] == reply->0);
+                zone_index
+            };
+            assert(0 <= j < covered.len());
+            assert(covered[j] == picks[j]);
+            assert(covered[j] == next[i].zone);
+            assert(covered.contains(next[i].zone));
+        };
     };
 }
 
@@ -1742,6 +1772,7 @@ fn walk_terminates(start: u32, replies: &[BucketSeen]) -> (reads: u32)
     ensures
         1 <= reads <= MAX_BUCKET_READS,
 {
+    assert(MAX_BUCKET_READS == 130);
     let mut depth = start;
     let mut descending = false;
     let mut reads = 0u32;
@@ -1775,6 +1806,8 @@ fn member_lookup_bounded(cached: u32, direct_found: bool, replies: &[BucketSeen]
         1 <= gets <= MEMBER_LOOKUP_READS,
         direct_found ==> gets == 1,
 {
+    assert(MEMBER_LOOKUP_READS == 1 + MAX_BUCKET_READS);
+    assert(MAX_BUCKET_READS == 130);
     let (depth, follow_walk) = member_lookup(cached, direct_found);
     if follow_walk {
         1 + walk_terminates(depth, replies)
@@ -1786,6 +1819,7 @@ fn member_lookup_bounded(cached: u32, direct_found: bool, replies: &[BucketSeen]
 /// A trie maps (depth, prefix) to its summary kind (true for a split).
 /// Each non-root bucket has a split parent; a published split has both
 /// children. The empty map is a zone before its root is written.
+#[verifier::opaque]
 spec fn complete_bucket_trie(trie: Map<(u32, u64), bool>) -> bool {
     forall|bucket: (u32, u64)| #[trigger] trie.dom().contains(bucket) ==> {
         let (depth, prefix) = bucket;
@@ -1813,6 +1847,7 @@ spec fn target_bucket_seen(trie: Map<(u32, u64), bool>, target: u64, depth: u32)
     }
 }
 
+#[verifier::rlimit(30)]
 proof fn target_ancestor_is_split(trie: Map<(u32, u64), bool>, target: u64, depth: u32, ancestor: u32)
     requires
         complete_bucket_trie(trie),
@@ -1828,7 +1863,10 @@ proof fn target_ancestor_is_split(trie: Map<(u32, u64), bool>, target: u64, dept
     split_prefix_bits(target, parent_depth);
     let parent = (parent_depth, prefix_of(target, parent_depth));
     assert(parent == (parent_depth, prefix_of(target, depth) >> 1u64));
-    assert(trie.dom().contains(parent) && trie[parent]);
+    assert(trie.dom().contains(parent) && trie[parent]) by {
+        reveal(complete_bucket_trie);
+        assert(trie.dom().contains(bucket));
+    };
     assert(target_bucket_seen(trie, target, parent_depth) == BucketSeen::Split);
     if ancestor < parent_depth {
         target_ancestor_is_split(trie, target, parent_depth, ancestor);
@@ -1862,6 +1900,7 @@ spec fn walk_trie(
     }
 }
 
+#[verifier::rlimit(30)]
 proof fn walk_finds_leaf_from(
     trie: Map<(u32, u64), bool>,
     target: u64,
@@ -1900,6 +1939,7 @@ proof fn walk_finds_leaf_from(
     }
 }
 
+#[verifier::rlimit(30)]
 proof fn walk_finds_leaf(trie: Map<(u32, u64), bool>, target: u64, cached: u32, leaf: u32)
     requires
         complete_bucket_trie(trie),
@@ -1909,9 +1949,11 @@ proof fn walk_finds_leaf(trie: Map<(u32, u64), bool>, target: u64, cached: u32, 
         walk_trie(trie, target, cached, false, MAX_BUCKET_READS as nat)
             == (TrieWalkResult::Found { depth: leaf, prefix: prefix_of(target, leaf) }),
 {
+    assert(MAX_BUCKET_READS == 130);
     walk_finds_leaf_from(trie, target, cached, false, leaf, MAX_BUCKET_READS as nat);
 }
 
+#[verifier::rlimit(30)]
 proof fn walk_without_root(trie: Map<(u32, u64), bool>, target: u64, depth: u32, budget: nat)
     requires
         complete_bucket_trie(trie),
