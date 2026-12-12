@@ -1786,37 +1786,24 @@ mutation-controls: Publish after releasing the slot lock; admit before reading t
 
 ## KEYHOME-FOLLOW Success implies the secondary is at or past the primary; erasure completes only in both buckets
 status: todo
-files: keyhome/src/home.rs; keyhome/src/keyring.rs; keyhome/src/lineage.rs; keyhome/src/segment.rs; keyhome/README.md
-obligation: Model the key home as two maps from path to (revision, payload | tombstone), the primary written only by
-  conditional puts whose revision is the replaced one's plus one (a tombstone at u64::MAX), the secondary written only
-  by `follow`, plain deletes in both, and any put or get of either bucket failing at any point.
-  (1) Success implies the secondary is at or past the primary: whenever `KeyHome::{write, tombstone, settle,
-  follow_stored}`, `Keyrings::{create, update, retire, settle}`, `LineageSecrets::{create, delete, create_custody,
-  revoke_custody}` or `SegmentKeys::{create_segment_key, delete_segment_key}` returns `Ok`, the secondary's revision at
-  each path it changed or found already changed is at least the primary's revision there as the operation read or wrote
-  it; for `update` that includes the no-op case (`next == current`), whether the read came from the primary or, the
-  primary unreachable, from the secondary (then it refuses rather than succeed); and `create_segment_key` succeeds
-  only once the pool KEK it sealed under is in the secondary.
-  (2) Retry completes: from any state an operation's failure leaves, a rerun of the same operation that succeeds
-  establishes (1); in particular a rerun of a puncturing `update` whose follow failed, and of `retire` or
-  `tombstone` whose secondary tombstone failed.
-  (3) Monotone secondary: no step lowers the secondary's revision at a path, and only `delete` removes it.
-  (4) Erasure in both buckets: if a keyring read at primary revision r has leaf L punctured, and a later
-  `Keyrings::settle` returns `Ok`, then every revision either bucket holds from then on has L punctured or is the
-  tombstone (keyring revisions only add punctures, `rotation::puncture`); `Settled::Retired` implies both hold the
-  tombstone.
-  (5) Fallback reads: `KeyHome::read` with the primary unreachable never returns a revision below one an acknowledged
-  (`Ok`) operation wrote at that path, so never a page key derivable before an acknowledged puncture or a key before an
-  acknowledged tombstone. It may return the revision before an unacknowledged one: state this as the only exception.
-maps-to: `KeyHome::{read, write, follow, settle, follow_stored, tombstone, delete}`; `Keyrings::{update, retire,
-  settle}`; `LineageSecrets::{create, delete, create_custody}`; `SegmentKeys::{pool_kek, create_segment_key}`
-mutation-controls: Restore the `if next == current { return Ok(next); }` early return in `Keyrings::update` (breaks (1)
-  and (2)); make `follow_stored` follow a secondary-served copy instead of settling from the primary (breaks (1) with
-  the primary unreachable); let `KeyHome::settle` read the secondary on `keyhome::Error::Unavailable` (breaks (4)); return `Ok` from
-  `tombstone`'s already-retired branch without `follow` (breaks (2)); drop the `KekUse::Seal` settle in
-  `SegmentKeys::pool_kek` (breaks (1) for the KEK); let `follow` write over a higher secondary revision (breaks (3));
-  let `KeyHome::write` take a secondary-served `current` as its compare-and-swap base (a lagging base can roll the
-  primary back past a puncture where tags coincide, breaking (4)).
+files: keyhome/src/home.rs; keyhome/src/segment.rs; keyhome/README.md
+obligation: Model the key home as two maps from path to (revision, payload | tombstone), with conditional primary
+  writes, monotone secondary writes, plain deletes in both, and failures at any point.
+  (1) When `KeyHome::{write, tombstone, settle, follow_stored}` or `SegmentKeys::create_segment_key` succeeds,
+  the secondary holds that path at the observed or written primary revision or a later one. This includes a retry
+  that finds its change at the primary. Segment-key creation also requires a replicated wrapping KEK.
+  (2) A successful retry establishes (1), including a retry after the primary accepted a tombstone and following
+  it to the secondary failed. A secondary-served copy cannot establish settlement.
+  (3) Follow never lowers a secondary revision. Acknowledged deletion removes the key from both buckets.
+  A tombstone is permanent and prevents any future key creation at the same path.
+  (4) An availability fallback cannot return a key erased by an acknowledged operation. It can return a revision
+  preceding an unacknowledged erasure until the primary's change reaches the secondary.
+  RTDB owns the publication-keyring puncture and fork-family destruction obligations over this storage law.
+maps-to: `KeyHome::{read, write, follow, settle, follow_stored, tombstone, delete}`;
+  `SegmentKeys::{pool_kek, create_segment_key, delete_segment_key}`
+mutation-controls: Let `follow_stored` accept a secondary-served copy as settlement (breaks (1)); skip following
+  an existing tombstone (breaks (2)); allow `follow` to replace a higher secondary revision (breaks (3) and (4));
+  skip KEK settlement before wrapping a segment key (breaks (1)).
 
 ## PIPELINE-APPEND An ordered, bounded append pipeline: no gap, prefix-closed commit, definite-failure propagation
 status: todo

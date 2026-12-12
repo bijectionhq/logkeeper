@@ -25,10 +25,9 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
     buckets; subsequent reads refuse `SegmentKeyError::Punctured` once any
     cached `K_S` expires after `L_KEY`, and no future `create` can reuse the
     segment id.
-  - Implements `logkeeper_contract::segment_keys::SegmentKeys` under the
-    `logkeeper` feature.
-- **Lineage keys** (`LineageKeys`), **keyrings** (`Keyrings`, `KEYRING_FORMAT = 3`),
-  **custody-group keys** (`CustodyKeys`), and **GGM page encryption** (`ggm`, `page`).
+  - Implements `logkeeper_contract::SegmentKeys`.
+
+RTDB owns publication keyrings, page keys, lineage keys, and custody groups.
 
 ## Durability & multi-Region KMS
 
@@ -45,12 +44,6 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
   already made, a keyring update that changes nothing, a create that finds the
   object stored, or a repeated retirement: each follows what the primary holds.
   A write whose follow failed is not acknowledged, and its retry finishes it.
-- `Keyrings::settle(lineage, name)` brings a keyring's secondary copy up to the
-  primary's and answers `Settled::Live` or `Settled::Retired` only once the
-  secondary holds it. Every revision keeps every earlier puncture, so an erase
-  whose punctures were read in the keyring is complete in the key home once a
-  later `settle` succeeds. It needs the primary, refuses `Error::Unavailable` (or
-  `Busy`) while either bucket lags or is out of reach, and reads no key material.
 - A read falls back to the secondary only while the primary is unreachable. It
   serves a revision at or past every acknowledged one, so it never brings back a
   key whose puncture or tombstone was acknowledged. A destruction still in
@@ -68,13 +61,12 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
 ## Features
 
 - `aws`: enables `AwsKms` (AWS SDK for KMS).
-- `logkeeper`: implements `logkeeper_contract::segment_keys::SegmentKeys` for
-  `keyhome::SegmentKeys`.
+- `local` enables `FileKeyBucket` and `FileKms`.
 
 A default build pulls in no AWS SDK. With `aws`, keyhome still links no AWS
 SDK HTTP client or TLS stack: `AwsKms` takes `aws_sdk_kms::Client`s built
 over the embedding process's own transport.
 
 ```toml
-keyhome = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["logkeeper", "aws"] }
+keyhome = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["aws"] }
 ```
