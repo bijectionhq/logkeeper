@@ -241,7 +241,8 @@ prepare_keeper() {
 }
 
 # The keeper's configuration (`transport::Config`, deny_unknown_fields) from
-# the pool's deployment and this keeper's UUID, zone and address:
+# the pool's deployment and this keeper's UUID, zone and addresses (one or
+# more `host:port`, every one it is reachable at: IPv4 and IPv6):
 # - `data`: the WAL (`<data>/segments`) on the instance store;
 # - its TLS identity, which also signs fence replies;
 # - `hints`: its hint under `hint/<cell>/` in the cell's registers bucket,
@@ -249,8 +250,11 @@ prepare_keeper() {
 # - `quiet_ms` (the cell's writer silence `q`, equal to the nodes'),
 #   `segment_expiry_secs` (at least 60 × q) and `capacity`.
 render_config() {
-    local deployment=$1 id=$2 zone=$3 address=$4
-    jq -e --arg keeper "$id" --arg zone "$zone" --arg address "$address" '{
+    local deployment=$1 id=$2 zone=$3 addresses
+    shift 3
+    (( $# > 0 )) || fail "render_config needs at least one address"
+    addresses=$(jq -cn '$ARGS.positional' --args "$@")
+    jq -e --arg keeper "$id" --arg zone "$zone" --argjson addresses "$addresses" '{
         keeper: $keeper,
         listen,
         metrics_listen,
@@ -265,7 +269,7 @@ render_config() {
         hints: {
             cell,
             bucket: ("s3://" + .registers_bucket),
-            advertise: [$address],
+            advertise: $addresses,
             ttl_secs: .hint_ttl_secs
         }
     } + (if .advance_directory == null then {} else {
@@ -288,7 +292,7 @@ pull_image() {
 
 start_keeper() {
     local store=/mnt/logkeeper runtime=/run/logkeeper deployment=/etc/logkeeper/deployment.json
-    local region image id zone address instance
+    local region image id zone port ipv4 ipv6 mac instance
     # shellcheck source=deploy/terraform/logkeeper-cluster/pki.sh
     source /usr/local/lib/logkeeper/pki.sh
 
@@ -300,14 +304,21 @@ start_keeper() {
     mount_instance_store "$store"
     id=$(prepare_keeper "$store" "$runtime" "$deployment" /etc/logkeeper/ca.pem)
     zone=$(imds placement/availability-zone)
-    address="$(imds local-ipv4):$(jq -er '.port' "$deployment")"
-    render_config "$deployment" "$id" "$zone" "$address" > "$runtime/keeper.json"
+    port=$(jq -er '.port' "$deployment")
+    # Dual-stack (R109): advertise the private IPv4 address and the
+    # interface's IPv6 address. A keeper without IPv6 does not start.
+    ipv4=$(imds local-ipv4) || fail "No private IPv4 address in instance metadata"
+    mac=$(imds mac) || fail "No MAC address in instance metadata"
+    ipv6=$(imds "network/interfaces/macs/$mac/ipv6s" | head -n 1) ||
+        fail "No IPv6 address in instance metadata"
+    [[ -n $ipv4 && -n $ipv6 ]] || fail "A keeper needs both an IPv4 and an IPv6 address"
+    render_config "$deployment" "$id" "$zone" "$ipv4:$port" "[$ipv6]:$port" > "$runtime/keeper.json"
 
     # Operators find a keeper's UUID on its instance.
     instance=$(imds instance-id)
     aws ec2 create-tags --resources "$instance" \
         --tags "Key=LogkeeperId,Value=$id" "Key=LogkeeperRunning,Value=$image" >/dev/null
-    echo "Keeper $id in $zone at $address on $image"
+    echo "Keeper $id in $zone at $ipv4:$port and [$ipv6]:$port on $image"
 
     chown 10001:10001 "$store/keeper/data"
     chgrp 10001 "$runtime" "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json}

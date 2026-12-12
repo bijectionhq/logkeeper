@@ -9,7 +9,7 @@
     "validity_days": 7
   },
   "port": 5448,
-  "listen": "0.0.0.0:5448",
+  "listen": "[::]:5448",
   "metrics_listen": "127.0.0.1:9448",
   "cell": "cell-a",
   "pool": "keepers",

@@ -59,6 +59,12 @@ resource "aws_security_group" "keeper" {
       condition     = length(distinct([for subnet in data.aws_subnet.keeper : subnet.availability_zone_id])) == length(var.private_subnet_ids)
       error_message = "Supply one subnet per availability zone."
     }
+    precondition {
+      # Keepers are dual-stack (R109): each takes an IPv6 address from its
+      # subnet and advertises it beside its private IPv4 address.
+      condition     = alltrue([for subnet in data.aws_subnet.keeper : subnet.ipv6_cidr_block != null && subnet.ipv6_cidr_block != ""])
+      error_message = "Every keeper subnet must be dual-stack (have an IPv6 CIDR block)."
+    }
   }
 }
 
@@ -80,6 +86,14 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   to_port           = 443
 }
 
+resource "aws_vpc_security_group_egress_rule" "https_ipv6" {
+  security_group_id = aws_security_group.keeper.id
+  cidr_ipv6         = "::/0"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+}
+
 locals {
   # Common to every keeper of the pool, the input of keeper.sh's
   # `render_config` (deploy/tests/keeper-deployment.json is an example). The
@@ -93,7 +107,8 @@ locals {
     image               = local.keeper_image
     pki                 = local.keeper_pki
     port                = local.port
-    listen              = "0.0.0.0:${local.port}"
+    # One dual-stack socket (IPV6_V6ONLY off) serves IPv4 and IPv6.
+    listen              = "[::]:${local.port}"
     metrics_listen      = "127.0.0.1:${local.metrics_port}"
     cell                = var.cell
     pool                = local.keeper_pool
@@ -110,12 +125,19 @@ resource "aws_launch_template" "keeper" {
   name_prefix             = "${var.name}-keeper-"
   image_id                = var.ami_id
   instance_type           = var.instance_type
-  vpc_security_group_ids  = [aws_security_group.keeper.id]
   disable_api_stop        = true
   disable_api_termination = true
   # A stopped keeper never resumes: its successor is a new identity.
   instance_initiated_shutdown_behavior = "terminate"
   update_default_version               = true
+
+  # Dual-stack (R109): the keeper's interface takes one IPv6 address from its
+  # subnet; keeper.sh advertises it beside the private IPv4 address.
+  network_interfaces {
+    device_index       = 0
+    security_groups    = [aws_security_group.keeper.id]
+    ipv6_address_count = 1
+  }
 
   iam_instance_profile {
     arn = aws_iam_instance_profile.keeper.arn

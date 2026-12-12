@@ -1,6 +1,6 @@
 {
   "keeper": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
-  "listen": "0.0.0.0:5448",
+  "listen": "[::]:5448",
   "metrics_listen": "127.0.0.1:9448",
   "data": "/var/lib/logkeeper/data",
   "zone": "eu-west-1a",
@@ -14,7 +14,8 @@
     "cell": "cell-a",
     "bucket": "s3://cell-a-reg-111122223333-eu-west-1",
     "advertise": [
-      "10.0.1.17:5448"
+      "10.0.1.17:5448",
+      "[fd00::17]:5448"
     ],
     "ttl_secs": 30
   },
