@@ -213,7 +213,7 @@ mod tests {
             Family::Ipv6
         );
         assert_eq!(
-            Family::preferred_by(Some(at("10.0.0.1:1").ip())),
+            Family::preferred_by(Some("10.0.0.1".parse().unwrap())),
             Family::Ipv4
         );
     }
