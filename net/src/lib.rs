@@ -32,7 +32,7 @@ mod segment;
 #[cfg(feature = "tls")]
 mod transport;
 
-pub use client::{Transport, TransportError};
+pub use client::{ConnectionFailure, Transport, TransportError};
 pub use lifetime::{EXPIRING_AT, RENEW_AT, RENEW_JITTER, Standing, Validity};
 pub use port::{KeeperPort, PortError};
 pub use segment::{Hold, SegmentService, answer_segment, call};

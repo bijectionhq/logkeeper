@@ -3,6 +3,8 @@
 //! `tls`) gives the mutual-TLS implementation; tests and the test kit give
 //! in-process ones.
 
+use std::net::SocketAddrV6;
+
 #[cfg(feature = "tls")]
 use std::io;
 
@@ -12,13 +14,26 @@ use logkeeper_contract::{BoxFuture, IdentityId, KeeperId, NodeId};
 /// A failed delivery may have taken effect.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TransportError {
-    Unreachable,
+    /// Connection or delivery failed. A failed dial records each endpoint
+    /// it tried, in the order the attempts began.
+    Unreachable {
+        attempted: Vec<(SocketAddrV6, ConnectionFailure)>,
+    },
     TimedOut,
     Protocol(String),
     /// The keeper's addresses were refused before any was dialed: member
     /// networking is IPv6 only (R128), so an IPv4 or IPv4-mapped address is
     /// never dialed. Nothing was sent.
     NotMember(logkeeper_proto::MemberAddressError),
+}
+
+/// Why an attempted endpoint failed to open an authenticated connection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConnectionFailure {
+    Io(std::io::ErrorKind),
+    Http2(String),
+    Protocol(String),
+    TimedOut,
 }
 
 /// The client side of the keeper wire. Calls run on mTLS sessions opened

@@ -35,8 +35,11 @@
 //! Clients reach keepers through a [`Discovery`] (`<uuid>.<domain>:5448` in
 //! DNS deployments, AAAA only), which gives every IPv6 address a keeper
 //! serves at. Member networking is IPv6 only (R128): the dialer refuses an
-//! IPv4 or IPv4-mapped address (`logkeeper_proto::member_address`,
-//! [`crate::TransportError::NotMember`]) and tries the others in order.
+//! IPv4 or IPv4-mapped address (`logkeeper_proto::member_address`) and tries
+//! the others in order. A failed race reports
+//! [`crate::TransportError::Unreachable`] with the endpoints attempted.
+//! [`crate::TransportError::NotMember`] is reserved for an address refusal
+//! before any attempt.
 //! Whichever address answers, the client checks that the answering
 //! certificate names the keeper it asked for in the `keepers` pool:
 //! identity is the URI SANs, never an address.

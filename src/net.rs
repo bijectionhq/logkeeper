@@ -48,7 +48,7 @@ impl KeeperPort for TransportPort {
                     // A reply that does not decode is a `Protocol` error; a
                     // keeper with no IPv6 member address (R128) is never
                     // dialed.
-                    TransportError::Unreachable
+                    TransportError::Unreachable { .. }
                     | TransportError::Protocol(_)
                     | TransportError::NotMember(_) => PortError::Unreachable,
                 })
@@ -129,7 +129,7 @@ mod tests {
                     .lock()
                     .get(&keeper)
                     .cloned()
-                    .ok_or(TransportError::Unreachable)?;
+                    .ok_or(TransportError::Unreachable { attempted: Vec::new() })?;
                 let store: Arc<dyn SegmentService> = Arc::new(Served(store));
                 logkeeper_net::answer_segment(Some(store), &self.caller, body).await
             })

@@ -73,7 +73,7 @@ impl Transport for LoseForwardReply {
                 ));
                 self.acknowledged.notify_one();
                 self.release.notified().await;
-                return Err(TransportError::Unreachable);
+                return Err(TransportError::Unreachable { attempted: Vec::new() });
             }
             Ok(answer)
         })
@@ -1265,7 +1265,7 @@ impl Transport for ViewTestTransport {
                 stream, mutation: OwnerMutation::Boundary(marker), ..
             }) if stream != &marker.predecessor)
             {
-                return Err(TransportError::Unreachable);
+                return Err(TransportError::Unreachable { attempted: Vec::new() });
             }
             if let Some(hold) = &self.hold_watermarks
                 && keeper == hold.owner
@@ -1280,7 +1280,7 @@ impl Transport for ViewTestTransport {
                 )
             {
                 let _ = hold.attempts.send(self.caller.node);
-                return Err(TransportError::Unreachable);
+                return Err(TransportError::Unreachable { attempted: Vec::new() });
             }
             if let Some(hold) = &self.hold_watermarks
                 && self.caller.node.0 == hold.owner.0
@@ -1297,7 +1297,7 @@ impl Transport for ViewTestTransport {
                 .unwrap()
                 .get(&keeper)
                 .cloned()
-                .ok_or(TransportError::Unreachable)?;
+                .ok_or(TransportError::Unreachable { attempted: Vec::new() })?;
             let caller = self.caller.clone();
             let reply = tokio::task::spawn_blocking(move || store.step(&caller, request))
                 .await
@@ -1908,7 +1908,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         reader
             .call(issued, read(2, &parent, Some(saved.clone()), 10))
             .await,
-        Err(TransportError::Unreachable)
+        Err(TransportError::Unreachable { attempted }) if attempted.is_empty()
     ));
     let mut after_leave = after_join.clone();
     after_leave.members.retain(|source| source.keeper != issued);

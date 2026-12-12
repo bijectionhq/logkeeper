@@ -5,7 +5,7 @@ use logkeeper_contract::{
     AdvanceStream, KeeperId, MAX_ADVANCES, OwnerCursor, OwnerReadError, RangeTraffic, SourceMarker,
 };
 use logkeeper_keeper::{SegmentStore, SourceCut, SourcePage};
-use logkeeper_net::{Transport, call};
+use logkeeper_net::{ConnectionFailure, Transport, TransportError, call};
 use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply, SegRequest};
 
 /// Progress after a bounded source-forwarding turn.
@@ -324,7 +324,14 @@ impl AdvanceForwarder {
             Ok(SegReply::Refused(SegRefusal::PeerExpired | SegRefusal::Stopping)) => {
                 Err(OwnerReadError::Unavailable)
             }
-            Ok(_) | Err(logkeeper_net::TransportError::Protocol(_)) => Err(OwnerReadError::Invalid),
+            Ok(_) | Err(TransportError::Protocol(_)) => Err(OwnerReadError::Invalid),
+            Err(TransportError::Unreachable { attempted })
+                if attempted
+                    .iter()
+                    .any(|(_, failure)| matches!(failure, ConnectionFailure::Protocol(_))) =>
+            {
+                Err(OwnerReadError::Invalid)
+            }
             Err(_) => Err(OwnerReadError::Unavailable),
         }
     }

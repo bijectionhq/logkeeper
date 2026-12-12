@@ -4,7 +4,11 @@ use std::{io, net::SocketAddrV6, pin::pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, Caller, IdentityId, KeeperId, NodeId};
-use tokio::{net::TcpStream, sync::watch, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::watch,
+    time::{Instant, timeout, timeout_at},
+};
 use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
@@ -18,7 +22,7 @@ use super::{
     pool::{Lease, Pools},
 };
 use crate::certificate::{NodeIdentity, named};
-use crate::client::{Transport, TransportError};
+use crate::client::{ConnectionFailure, Transport, TransportError};
 use crate::kwire::{ALPN, HEADER_LIMIT, SEGMENT_URI, body_len, receive_body, send_body};
 use crate::lifetime::wall_ms;
 
@@ -76,19 +80,17 @@ impl Client {
             .connector
             .as_ref()
             .map_err(|error| TransportError::Protocol(error.clone()))?;
-        timeout(CONNECT_TIMEOUT, async {
-            let addresses = self
-                .discovery
-                .locate(keeper)
-                .await
-                .map_err(|_| TransportError::Unreachable)?;
-            dial(&addresses, |address| {
-                self.open_address(keeper, address, connector, &tls.roots)
-            })
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let addresses = timeout_at(deadline, self.discovery.locate(keeper))
             .await
+            .map_err(|_| TransportError::TimedOut)?
+            .map_err(|_| TransportError::Unreachable {
+                attempted: Vec::new(),
+            })?;
+        dial(&addresses, deadline, |address| {
+            self.open_address(keeper, address, connector, &tls.roots)
         })
         .await
-        .map_err(|_| TransportError::TimedOut)?
     }
 
     async fn open_address(
@@ -97,23 +99,23 @@ impl Client {
         address: SocketAddrV6,
         connector: &TlsConnector,
         roots: &RootCertStore,
-    ) -> Result<Opened, TransportError> {
+    ) -> Result<Opened, ConnectionFailure> {
         let socket = TcpStream::connect(address)
             .await
-            .map_err(|_| TransportError::Unreachable)?;
+            .map_err(|error| ConnectionFailure::Io(error.kind()))?;
         socket
             .set_nodelay(true)
-            .map_err(|_| TransportError::Unreachable)?;
+            .map_err(|error| ConnectionFailure::Io(error.kind()))?;
         // The verifier checks the keeper URI identity, never an address or IP
         // SAN (R128: every dialed address is IPv6).
         let name = ServerName::try_from("logkeeper").expect("valid placeholder name");
         let channel = connector
             .connect(name, socket)
             .await
-            .map_err(|_| TransportError::Unreachable)?;
+            .map_err(|error| ConnectionFailure::Io(error.kind()))?;
         let (_, session) = channel.get_ref();
         if session.alpn_protocol() != Some(ALPN) {
-            return Err(TransportError::Protocol("keeper ALPN mismatch".into()));
+            return Err(ConnectionFailure::Protocol("keeper ALPN mismatch".into()));
         }
         let chain = session.peer_certificates().unwrap_or_default();
         let answered = chain.first().and_then(|leaf| named(leaf).ok());
@@ -122,18 +124,18 @@ impl Client {
                 && named.is_keeper()
                 && named.caller.scope.cell == self.caller.scope.cell
         }) {
-            return Err(TransportError::Protocol(
+            return Err(ConnectionFailure::Protocol(
                 "the answering certificate names another keeper or cell".into(),
             ));
         }
         let peer = PeerExpiry::verified(roots, chain, KeyUsage::server_auth(), wall_ms())
-            .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            .map_err(|error| ConnectionFailure::Protocol(error.to_string()))?;
         let (sender, connection) = h2::client::Builder::new()
             .enable_push(false)
             .max_header_list_size(HEADER_LIMIT)
             .handshake(channel)
             .await
-            .map_err(|error| StreamError::H2(error).transport())?;
+            .map_err(|error| ConnectionFailure::Http2(error.to_string()))?;
         Ok((sender, connection, peer))
     }
 
@@ -243,7 +245,9 @@ impl StreamError {
 
     fn transport(self) -> TransportError {
         if self.h2().is_some() {
-            return TransportError::Unreachable;
+            return TransportError::Unreachable {
+                attempted: Vec::new(),
+            };
         }
         match self {
             Self::Protocol(error) => TransportError::Protocol(error.to_string()),

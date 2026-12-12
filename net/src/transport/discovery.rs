@@ -15,11 +15,11 @@ use std::{
 use futures::{StreamExt, stream::FuturesUnordered};
 use logkeeper_contract::{BoxFuture, KeeperId};
 use logkeeper_proto::member_address;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::{
     certificate::{invalid, parse_node},
-    client::TransportError,
+    client::{ConnectionFailure, TransportError},
 };
 
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
@@ -96,72 +96,93 @@ impl Discovery for StaticDiscovery {
 
 /// Race complete connection attempts over a keeper's member addresses, in
 /// the order given; known addresses can start while names resolve. An IPv4
-/// or IPv4-mapped address, given or resolved, is refused and never dialed
-/// (`TransportError::NotMember` when nothing else was tried). The next
-/// attempt starts early when none remain in flight.
+/// or IPv4-mapped address is refused before dialing. When no endpoint
+/// answers, report every attempt. An admission refusal is returned only
+/// if no attempt started. The next attempt starts early when none remain
+/// in flight.
 pub(super) async fn dial<T, F>(
     addresses: &[String],
+    deadline: Instant,
     connect: impl Fn(SocketAddrV6) -> F,
 ) -> Result<T, TransportError>
 where
-    F: Future<Output = Result<T, TransportError>>,
+    F: Future<Output = Result<T, ConnectionFailure>>,
 {
-    let mut ready = VecDeque::new();
-    let mut names = FuturesUnordered::new();
-    let mut seen = HashSet::new();
-    let mut failure = TransportError::Unreachable;
-    let mut admit = |address: SocketAddr,
-                     ready: &mut VecDeque<SocketAddrV6>,
-                     failure: &mut TransportError| {
-        match member_address(address) {
-            Ok(member) => {
-                if seen.insert(member) {
-                    ready.push_back(member);
-                }
-            }
-            Err(refusal) => {
-                if *failure == TransportError::Unreachable {
-                    *failure = TransportError::NotMember(refusal);
-                }
-            }
-        }
-    };
-    for address in addresses {
-        if let Ok(socket) = address.parse() {
-            admit(socket, &mut ready, &mut failure);
-        } else {
-            names.push(tokio::net::lookup_host(address.as_str()));
-        }
-    }
-
-    let mut attempts = FuturesUnordered::new();
-    let mut next_attempt = Instant::now();
-    loop {
-        if !ready.is_empty() && (attempts.is_empty() || Instant::now() >= next_attempt) {
-            let address = ready.pop_front().expect("ready address");
-            attempts.push(connect(address));
-            next_attempt = Instant::now() + ATTEMPT_DELAY;
-            continue;
-        }
-        let queued = !ready.is_empty();
-        tokio::select! {
-            Some(result) = attempts.next(), if !attempts.is_empty() => {
-                match result {
-                    Ok(opened) => return Ok(opened),
-                    Err(TransportError::Unreachable) => {}
-                    Err(error) => failure = error,
-                }
-            }
-            Some(result) = names.next(), if !names.is_empty() => {
-                if let Ok(found) = result {
-                    for address in found {
-                        admit(address, &mut ready, &mut failure);
+    let mut refusal = None;
+    let mut attempted = Vec::new();
+    let result = timeout_at(deadline, async {
+        let mut ready = VecDeque::new();
+        let mut names = FuturesUnordered::new();
+        let mut seen = HashSet::new();
+        let mut admit =
+            |address: SocketAddr, ready: &mut VecDeque<SocketAddrV6>| match member_address(address)
+            {
+                Ok(member) => {
+                    if seen.insert(member) {
+                        ready.push_back(member);
                     }
                 }
+                Err(error) => {
+                    refusal.get_or_insert(error);
+                }
+            };
+        for address in addresses {
+            if let Ok(socket) = address.parse() {
+                admit(socket, &mut ready);
+            } else {
+                names.push(tokio::net::lookup_host(address.as_str()));
             }
-            () = sleep_until(next_attempt), if queued => {}
-            else => return Err(failure),
         }
+
+        let mut attempts = FuturesUnordered::new();
+        let mut next_attempt = Instant::now();
+        loop {
+            if !ready.is_empty() && (attempts.is_empty() || Instant::now() >= next_attempt) {
+                let address = ready.pop_front().expect("ready address");
+                let index = attempted.len();
+                attempted.push((address, None));
+                let attempt = connect(address);
+                attempts.push(async move { (index, attempt.await) });
+                next_attempt = Instant::now() + ATTEMPT_DELAY;
+                continue;
+            }
+            let queued = !ready.is_empty();
+            tokio::select! {
+                Some((index, result)) = attempts.next(), if !attempts.is_empty() => {
+                    match result {
+                        Ok(opened) => return Some(opened),
+                        Err(error) => attempted[index].1 = Some(error),
+                    }
+                }
+                Some(result) = names.next(), if !names.is_empty() => {
+                    if let Ok(found) = result {
+                        for address in found {
+                            admit(address, &mut ready);
+                        }
+                    }
+                }
+                () = sleep_until(next_attempt), if queued => {}
+                else => return None,
+            }
+        }
+    })
+    .await;
+
+    match result {
+        Ok(Some(opened)) => Ok(opened),
+        _ if !attempted.is_empty() => Err(TransportError::Unreachable {
+            attempted: attempted
+                .into_iter()
+                .map(|(address, outcome)| (address, outcome.unwrap_or(ConnectionFailure::TimedOut)))
+                .collect(),
+        }),
+        Err(_) => Err(TransportError::TimedOut),
+        Ok(None) => Err(refusal.map_or(
+            TransportError::Unreachable {
+                attempted: Vec::new(),
+            },
+            TransportError::NotMember,
+        )),
     }
 }
 
@@ -219,10 +240,12 @@ mod tests {
         }
     }
 
-    async fn tcp(address: SocketAddrV6) -> Result<TcpStream, TransportError> {
+    const DIAL_BUDGET: Duration = Duration::from_secs(5);
+
+    async fn tcp(address: SocketAddrV6) -> Result<TcpStream, ConnectionFailure> {
         TcpStream::connect(address)
             .await
-            .map_err(|_| TransportError::Unreachable)
+            .map_err(|error| ConnectionFailure::Io(error.kind()))
     }
 
     /// A port of `::1` nothing listens on: bound, then released.
@@ -240,7 +263,9 @@ mod tests {
         let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
         let open = listener.local_addr().unwrap();
         let addresses = vec![closed_port().await.to_string(), open.to_string()];
-        let socket = dial(&addresses, tcp).await.unwrap();
+        let socket = dial(&addresses, Instant::now() + DIAL_BUDGET, tcp)
+            .await
+            .unwrap();
         assert_eq!(socket.peer_addr().unwrap(), open);
         let (_accepted, from) = listener.accept().await.unwrap();
         assert_eq!(from, socket.local_addr().unwrap());
@@ -253,12 +278,12 @@ mod tests {
         let requested_keeper = "[::1]:3".parse::<SocketAddrV6>().unwrap();
         let addresses = [silent, other_keeper, requested_keeper].map(|at| at.to_string());
         let started = Instant::now();
-        let result = dial(&addresses, |address| async move {
+        let result = dial(&addresses, started + DIAL_BUDGET, |address| async move {
             if address == silent {
                 return std::future::pending().await;
             }
             if address == other_keeper {
-                return Err(TransportError::Protocol("wrong keeper".into()));
+                return Err(ConnectionFailure::Protocol("wrong keeper".into()));
             }
             tokio::time::sleep(ATTEMPT_DELAY).await;
             Ok(address)
@@ -276,7 +301,7 @@ mod tests {
     /// address, only the IPv6 one is dialed.
     #[tokio::test]
     async fn an_ipv4_address_is_refused_and_never_dialed() {
-        let never = |address: SocketAddrV6| -> std::future::Ready<Result<(), TransportError>> {
+        let never = |address: SocketAddrV6| -> std::future::Ready<Result<(), ConnectionFailure>> {
             panic!("dialed {address}")
         };
         for (address, refusal) in [
@@ -285,16 +310,16 @@ mod tests {
             ("[::ffff:10.0.0.1]:5448", MemberAddressError::Ipv4Mapped),
         ] {
             assert_eq!(
-                dial(&[address.to_owned()], never).await,
+                dial(&[address.to_owned()], Instant::now() + DIAL_BUDGET, never).await,
                 Err(TransportError::NotMember(refusal))
             );
         }
 
         let dialed = std::sync::Mutex::new(Vec::new());
         let addresses = ["10.0.0.1:5448".to_owned(), "[fd00::1]:5448".to_owned()];
-        let result = dial(&addresses, |address| {
+        let result = dial(&addresses, Instant::now() + DIAL_BUDGET, |address| {
             dialed.lock().unwrap().push(address);
-            async move { Ok::<_, TransportError>(address) }
+            async move { Ok(address) }
         })
         .await;
         assert_eq!(result, Ok("[fd00::1]:5448".parse().unwrap()));
@@ -304,17 +329,42 @@ mod tests {
         );
     }
 
-    /// With every address refusing or an empty set, no keeper is reachable.
     #[tokio::test]
-    async fn a_dial_fails_when_no_address_accepts() {
-        let refused = closed_port().await;
+    async fn a_dial_reports_attempted_endpoints_even_when_an_address_is_refused() {
+        let ipv6 = "[fd00::1]:5448".parse::<SocketAddrV6>().unwrap();
+        let addresses = [
+            "10.0.0.1:5448".to_owned(),
+            ipv6.to_string(),
+            ipv6.to_string(),
+        ];
+        let failure = ConnectionFailure::Io(io::ErrorKind::ConnectionRefused);
         assert_eq!(
-            dial(&[refused.to_string()], tcp).await.unwrap_err(),
-            TransportError::Unreachable
+            dial(&addresses, Instant::now() + DIAL_BUDGET, |_| {
+                std::future::ready(Err::<(), _>(failure.clone()))
+            })
+            .await,
+            Err(TransportError::Unreachable {
+                attempted: vec![(ipv6, failure)]
+            })
         );
         assert!(matches!(
-            dial(&[], tcp).await,
-            Err(TransportError::Unreachable)
+            dial(&[], Instant::now() + DIAL_BUDGET, tcp).await,
+            Err(TransportError::Unreachable { attempted }) if attempted.is_empty()
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_deadline_reports_the_pending_endpoint() {
+        let address = "[fd00::1]:5448".parse::<SocketAddrV6>().unwrap();
+        let result = dial(&[address.to_string()], Instant::now() + DIAL_BUDGET, |_| {
+            std::future::pending::<Result<(), ConnectionFailure>>()
+        })
+        .await;
+        assert_eq!(
+            result,
+            Err(TransportError::Unreachable {
+                attempted: vec![(address, ConnectionFailure::TimedOut)]
+            })
+        );
     }
 }
