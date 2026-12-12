@@ -71,7 +71,7 @@ pub struct LogConfig {
     /// safety bound).
     pub max_segment_records: u64,
     /// How long [`Log::bounded_time`] reuses a witnessed interval (default
-    /// `WITNESS_REUSE`, 1 s; zero: never, SCALE-v1 S3).
+    /// `WITNESS_REUSE`, 1 s, or zero to disable reuse).
     pub witness_reuse: Duration,
     /// API-v1 §5.4, EG5.1: most appends one writer keeps claimed and not yet
     /// delivered: default 16, from 1 to 1024. `Writer::send` refuses `Busy`

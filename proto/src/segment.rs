@@ -225,11 +225,11 @@ pub enum SegRefusal {
     PeerExpired,
     /// The keeper is shutting down and no longer holds reads.
     Stopping,
-    /// SCALE-v1.1 S7: the keeper is draining and takes no new segment.
+    /// The keeper is draining and takes no new segment (SPEC §2.3).
     /// Definite: nothing was created, and the writer places the segment on
     /// another keeper. It still serves the segments it holds.
     Draining,
-    /// HEADS-v1 H2: the seal's `previous` is not this keeper's chain at the
+    /// The seal's `previous` disagrees with this keeper's chain at the
     /// seal's `previous_last`, which it holds (or the seal equivocates with
     /// one it holds). Definite: nothing was stored. Equivocation evidence:
     /// `held` is this keeper's own writer seal at the same `last`, else the

@@ -1,18 +1,16 @@
-//! Per-segment data keys (`IDEAL.md` §0.1), stored create-only at
-//! `keys/<domain>/db/<db>/seg/<segment>` (SCALE-v1 S4) wrapped under the pool's
+//! Per-segment data keys (SPEC §1), stored create-only at
+//! `keys/<domain>/db/<db>/seg/<segment>` and wrapped under the pool's
 //! key-encryption key (`keys/<domain>/kek/<pool>`).
 //!
 //! - The pool's KEK is created create-only via KMS and cached per node so
 //!   creating or reading a segment key makes **zero KMS calls per segment**.
 //! - Each segment key `K_S` is written create-only under
 //!   `db/<db:032x>/seg/<segment:032x>`, sealed under the pool KEK with
-//!   AES-256-GCM. Its v3 envelope records `expected`, the head version the
-//!   creating genesis attempt's CAS expects (KS-ORPHAN-v1), and the pool whose
-//!   KEK wraps it (R88); the AAD binds `(pool, db, segment, expected)`. The
-//!   path names the database, not the pool: after a live move to another pool
-//!   of the domain one prefix holds keys wrapped under both pools' KEKs.
-//!   Envelopes before v3 (no recorded pool) are refused `Unsupported`, the hard
-//!   cutover that comes with `LOG_FORMAT` 22.
+//!   AES-256-GCM. Its envelope records `expected`, the head version the
+//!   creating genesis attempt's CAS expects, and the pool whose KEK wraps it.
+//!   The AAD binds `(pool, db, segment, expected)`. After a live move, the
+//!   database prefix can hold keys wrapped under both pools' KEKs.
+//!   Unrecognized envelopes are refused as `Unsupported`.
 //! - Readers fetch `K_S` and cache it for at most [`L_KEY`] on the monotonic
 //!   lease clock.
 //! - Deleting `K_S` evicts the local cache slot and tombstones its object in
@@ -47,7 +45,7 @@ enum KekUse {
     /// the secondary before the key is written.
     Seal,
 }
-/// The leading byte of a v3 segment-key payload: it records `expected` and its wrapping pool (R88).
+/// The tag for segment-key payloads carrying the expected head version and wrapping pool.
 const SEG_PAYLOAD_TAG: u8 = 3;
 /// AES-256-GCM over a 32-byte key: nonce, key and tag.
 const SEALED_KEY_LEN: usize = 12 + 32 + 16;
@@ -246,7 +244,7 @@ impl SegmentKeys {
 
     /// Writes `key` create-only at `keys/<domain>/db/<db>/seg/<segment>`,
     /// wrapped under the cached KEK of `pool`, recording `expected`: the head
-    /// version the creating genesis attempt's CAS expects (KS-ORPHAN-v1).
+    /// version the creating genesis attempt's CAS expects.
     /// Refuses [`Error::Conflict`] if already created or [`Error::Punctured`]
     /// if already deleted.
     pub async fn create_segment_key(
@@ -585,7 +583,7 @@ mod tests {
         assert!(reader.segment_key("p1", 8, 2).await.is_err());
     }
 
-    /// SCALE-v1 S4: listing one database reads only its prefix, leaves out
+    /// Listing one database reads only its prefix, leaves out
     /// tombstoned keys, and reports the `expected` each key's envelope records.
     #[tokio::test]
     async fn listing_reads_one_database_prefix_and_reports_expected_versions() {

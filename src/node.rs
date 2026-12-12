@@ -124,8 +124,8 @@ impl KeeperDirectory {
     }
 
     /// Reads the leaves of this node's hash points in the configured zones
-    /// (SCALE-v1.1 S6, S8: GETs only, in steady state `buckets × zones`,
-    /// walking from the depths the last refresh found), learns their live keepers' addresses, and
+    /// (SPEC §2.3). In steady state, `buckets × zones` GETs starting at the
+    /// depths found by the last refresh recover live keeper addresses. It then
     /// places new segments on their eligible keepers. Returns how many are
     /// eligible.
     pub async fn refresh(&self, log: &Log) -> io::Result<usize> {

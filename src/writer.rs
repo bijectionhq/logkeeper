@@ -44,7 +44,7 @@ type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
 
 /// Signs one batch seal (`SignKind::Batch`) with a segment writer key:
 /// the batch `(previous_last, last]`, the chain digest `previous` at
-/// `previous_last` and `chain` at `last` (HEADS-v1 H1).
+/// `previous_last` and `chain` at `last`.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_seal(
     signer: &Signer,

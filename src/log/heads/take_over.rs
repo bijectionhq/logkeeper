@@ -8,8 +8,8 @@
 //!    writer's appends are refused `Fenced` and its CAS on `head/p` loses.
 //! 2. Adopt: re-fence `S` (already fenced: the same `E` and chain), prepare
 //!    `S'` in `(q, db)` with `base = E + 1` and `predecessor = Segment { S, ..,
-//!    fence }`, its `K_S'` under pool `q`'s KEK expecting `v + 1`
-//!    (KS-ORPHAN-v1), and create `head/q` if absent at `v + 2`, `Hot { S' }`.
+//!    fence }`, its `K_S'` under pool `q`'s KEK expecting `v + 1`, and create
+//!    `head/q` if absent at `v + 2`, `Hot { S' }`.
 //!
 //! Every step is keyed by `head/p`'s `End`: after a crash between them, any
 //! node of `q` completes the adoption from it. Two racing adopters create one
@@ -155,8 +155,8 @@ impl Log {
             Ok(false) => (law::CasOutcome::Lost, None),
             Err(error) => (law::CasOutcome::Ambiguous, Some(error)),
         };
-        // KS-ORPHAN-v1, as for any genesis: a lost or ambiguous create keeps
-        // `K_S'` as an orphan candidate; a lost one also fences `S'` unused.
+        // Under the orphan-key rule, a lost or ambiguous create keeps
+        // `K_S'` as a candidate. A lost create fences the unused `S'`.
         let after = law::after_cas(outcome);
         if after.record_orphan {
             self.record_orphan(target, segment.id, segment.genesis.base);

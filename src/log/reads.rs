@@ -492,7 +492,7 @@ impl SegmentReader {
         })
     }
 
-    /// HEADS-v1 H3: one query round; the verified writer seal with the
+    /// One query round; the verified writer seal with the
     /// highest `last` at or below the quorum's committed position, from the
     /// responders' tip and signed seals. `None` for an empty segment (or
     /// nothing committed yet); `Unreachable` when the quorum carries no
@@ -519,7 +519,7 @@ impl SegmentReader {
             .ok_or(Refusal::Unreachable)
     }
 
-    /// HEADS-v1 H4: the seals of batches ending in `(after, committed]`,
+    /// The seals of batches ending in `(after, committed]`,
     /// ascending, at most `max`, from one keeper `Read` (the next member
     /// only if one fails): each verified, its chain checked against the
     /// records read, consecutive seals linked (`Corrupted` otherwise).
@@ -564,7 +564,7 @@ impl SegmentReader {
         Err(failure)
     }
 
-    /// HEADS-v1 H9: the writer's seal of the batch holding `at`, read from
+    /// The writer's seal of the batch holding `at`, read from
     /// the keepers, of a live or fenced segment not yet dropped.
     pub async fn seal_holding(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<BatchSeal> {
         self.heads.scoped_segment(segment)?;
@@ -728,7 +728,7 @@ impl SegmentReader {
     }
 }
 
-/// HEADS-v1 H4: the seals among `seals` ending within `records` (laid
+/// The seals among `seals` ending within `records` (laid
 /// after `chain`), ascending, at most `max`. Each must verify, meet the
 /// chain the records reach at its `last`, carry `previous` = that chain at
 /// its `previous_last` when it lies in the page, and link onto the seal

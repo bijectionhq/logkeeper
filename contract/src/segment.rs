@@ -293,7 +293,7 @@ pub fn chain_link(previous: &Digest32, leaf: &Digest32) -> Digest32 {
 }
 
 /// The segment writer's Ed25519 signature over `(segment, last,
-/// previous_last, previous, chain, plain_root, commit)` (HEADS-v1 H1). Signed with
+/// previous_last, previous, chain, plain_root, commit)`. Signed with
 /// [`SignKind::Batch`] for append and beacon batches and for the
 /// `CheckpointEvidence::Committed` seal.
 ///
@@ -399,19 +399,19 @@ impl BatchSeal {
         )
     }
 
-    /// HEADS-v1 H1: whether this seal's span is well formed for a segment
+    /// Whether this seal's span is well formed for a segment
     /// based at `base` (`logkeeper_law::seal_span_valid`).
     pub fn span_valid(&self, base: Lsn) -> bool {
         logkeeper_law::seal_span_valid(base.0, self.previous_last.0, self.last.0)
     }
 
-    /// HEADS-v1 H8, H9: whether this seal's batch holds `at`
+    /// Whether this seal's batch holds `at`
     /// (`previous_last < at <= last`).
     pub fn holds(&self, at: Lsn) -> bool {
         logkeeper_law::seal_holds(self.previous_last.0, self.last.0, at.0)
     }
 
-    /// HEADS-v1 H4: whether this seal links onto `before`, the seal of the
+    /// Whether this seal links onto `before`, the seal of the
     /// batch just before it (`logkeeper_law::seal_link`).
     pub fn links_onto(&self, before: &BatchSeal) -> bool {
         logkeeper_law::seal_link(
@@ -422,7 +422,7 @@ impl BatchSeal {
         )
     }
 
-    /// HEADS-v1 H7: whether this seal and `other` equivocate
+    /// Whether this seal and `other` equivocate
     /// (`logkeeper_law::seals_equivocate`). Meaningful only for two seals of
     /// one segment that both verified under its writer key; the caller
     /// checks both.
@@ -441,7 +441,7 @@ impl BatchSeal {
         )
     }
 
-    /// HEADS-v1 H1: whether this seal is a re-signature of `held`, a seal
+    /// Whether this seal is a re-signature of `held`, a seal
     /// ending at the same `last`: it keeps `held`'s `previous_last`,
     /// `previous`, `chain` and `plain_root`, only `commit` may differ
     /// (`logkeeper_law::reseal_admission`). A seal at another `last` is not

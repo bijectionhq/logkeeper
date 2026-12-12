@@ -1,4 +1,4 @@
-//! Keeper hints, the client's side (SCALE-v1 S1, v1.1 S6): reading the
+//! The client side of keeper hints (SPEC §2.3): reading the
 //! summaries keepers keep at `hint/<cell>/<zone>/b<p>/_members` and choosing
 //! members from them. Nothing else lists keepers: there is no central
 //! roster, and no node reads the whole cell.

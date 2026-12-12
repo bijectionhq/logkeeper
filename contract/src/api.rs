@@ -180,7 +180,7 @@ impl SignedWitness {
 /// refuses to sign: ten minutes.
 pub const MAX_WITNESS_STEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// `WITNESS_REUSE` (SCALE-v1 S3): how long `Clock::bounded_time` may reuse a
+/// `WITNESS_REUSE` bounds how long `Clock::bounded_time` may reuse a
 /// witnessed interval, widened, before it asks the keepers again: one second.
 pub const WITNESS_REUSE: std::time::Duration = std::time::Duration::from_secs(1);
 

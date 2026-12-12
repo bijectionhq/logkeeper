@@ -65,11 +65,11 @@ impl WriterCore {
                 commit: state.commit,
             });
         }
-        // HEADS-v1 H1: the re-signature keeps the batch's span and `previous`.
+        // The re-signature keeps the batch's span and `previous`.
         Ok(end.seal(signer, self.segment.id, state.commit))
     }
 
-    /// `Writer::committed_seal_holding` (HEADS-v1 H8): the seal of the batch
+    /// The seal of the batch
     /// holding `at`, in this writer's segment (`commit` = the writer's) or
     /// in a sealed predecessor it wrote (`commit = E(P)`).
     pub(super) fn committed_seal_holding(&self, at: Lsn) -> ReadResult<BatchSeal> {

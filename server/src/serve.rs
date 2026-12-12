@@ -1,4 +1,4 @@
-//! The keeper process's serving loop (SPEC r4 §2): its [`Config`], the
+//! The keeper process's serving loop (SPEC §2): its [`Config`], the
 //! segment store it opens, the identity reload, hint and metrics tasks, and
 //! the accept loop that hands each connection to
 //! `logkeeper_net::serve_connection` with the store as its
@@ -273,7 +273,7 @@ fn report_standing(standing: Standing, validity: Validity, now_ms: u64) {
     }
 }
 
-/// SCALE-v1.1 S7: `SIGUSR1` puts the keeper into draining, once and for
+/// `SIGUSR1` puts the keeper into draining, once and for
 /// the life of the process (restart without `draining` to take new
 /// segments again).
 #[cfg(unix)]

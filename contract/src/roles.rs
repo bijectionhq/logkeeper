@@ -236,7 +236,7 @@ pub trait SegmentReads: Send + Sync {
         members: &'a [Member],
     ) -> BoxFuture<'a, ReadResult<SegmentRef>>;
 
-    /// HEADS-v1 H3: one query round of `segment`'s members. The verified
+    /// One query round of `segment`'s members. The verified
     /// writer seal (`genesis.segment_key`, `SignKind::Batch`) with the
     /// highest `last` at or below the quorum's committed position
     /// (`Query::commit`), from the responders' tip and signed seals: the
@@ -248,7 +248,7 @@ pub trait SegmentReads: Send + Sync {
         segment: &'a SegmentRef,
     ) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>>;
 
-    /// HEADS-v1 H4: the seals of batches ending in `(after, committed]`,
+    /// The seals of batches ending in `(after, committed]`,
     /// ascending, at most `max`, from one keeper read. Each is verified
     /// and its chain checked against the records read; consecutive seals
     /// link (`BatchSeal::links_onto`), else `Corrupted` (equivocation
@@ -261,7 +261,7 @@ pub trait SegmentReads: Send + Sync {
         max: usize,
     ) -> BoxFuture<'a, ReadResult<Vec<BatchSeal>>>;
 
-    /// HEADS-v1 H9: the writer's seal of the batch holding `at`
+    /// The writer's seal of the batch holding `at`
     /// (`previous_last < at <= last <= committed`), read from the keepers,
     /// of a live or fenced segment not yet dropped. `Trimmed { base }` once
     /// `at` is below a keeper's base, `Punctured` once the segment is
@@ -354,7 +354,7 @@ pub trait Writer: Send + Sync {
     /// `Uncommitted { commit }` until `through` is committed.
     fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal>;
 
-    /// HEADS-v1 H8: a fresh writer seal of the batch holding `at`
+    /// A fresh writer seal of the batch holding `at`
     /// (`previous_last < at <= last`), in this writer's segment (`commit`
     /// = the writer's commit; `Uncommitted { commit }` while below `last`)
     /// or in a sealed predecessor whose signer it still holds (`commit =
@@ -411,8 +411,8 @@ pub trait Clock: Send + Sync {
         nonce: [u8; 32],
     ) -> BoxFuture<'a, ReadResult<Witnessed>>;
 
-    /// Keeper-witnessed wall time for `scope.cell` with no caller nonce
-    /// (SCALE-v1 S3): an implementation may answer from a witnessed
+    /// Keeper-witnessed wall time for `scope.cell` with no caller nonce.
+    /// An implementation may answer from a witnessed
     /// interval it obtained (by `witness` or from append acks) at most
     /// [`WITNESS_REUSE`](crate::WITNESS_REUSE) ago, widened at both ends by
     /// the local time elapsed and a drift bound (`lo` down, `hi` up), never

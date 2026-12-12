@@ -1,5 +1,4 @@
-//! The logkeeper client: database logs over chains of segments (SPEC r4,
-//! `IDEAL.md` §0). The contract it implements (the role traits
+//! The logkeeper client: database logs over chains of segments (SPEC). The contract it implements (the role traits
 //! `logkeeper_contract::{Heads, HeadReads, SegmentReads, Writer, Maintenance, Clock}`) and its
 //! vocabulary are `logkeeper-contract`'s (`docs/endgame/CONTRACT.md`,
 //! API-v1). `Log::seal(Next::Hot)` returns the only `Box<dyn Writer>` of the

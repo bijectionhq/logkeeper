@@ -597,7 +597,7 @@ impl SegmentStore {
         self.commit.live()
     }
 
-    /// SCALE-v1.1 S7: enters (or leaves) draining. While draining the
+    /// Enters or leaves draining. While draining the
     /// keeper refuses a new segment's genesis `SegRefusal::Draining` and
     /// serves the segments it holds; its hint advertises `Draining`. Not
     /// persisted: configuration or a signal sets it after a restart.

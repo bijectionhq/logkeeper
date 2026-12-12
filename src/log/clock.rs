@@ -60,8 +60,8 @@ impl WitnessClock {
     /// segment: one fresh round to `QUORUM + 1` zones of the node's keepers,
     /// one keeper each, and a second keeper in a zone whose first answer
     /// fails, picked by rendezvous on `(node, nonce)` ([`witness_picks`]): at
-    /// most `2 × (QUORUM + 1)` requests whatever the size of the cell
-    /// (SCALE-v1 S3). An answer counts only if it verifies for
+    /// most `2 × (QUORUM + 1)` requests whatever the size of the cell.
+    /// An answer counts only if it verifies for
     /// `(scope.cell, nonce)` under the keeper's identity and names the
     /// keeper and zone listed. Answers more than `MAX_WITNESS_STEP` above
     /// their median are dropped ([`Witnessed::inliers`]); the rest must span

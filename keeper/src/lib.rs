@@ -1,5 +1,4 @@
-//! The keeper: the server side of Logkeeper's segment wire (SPEC r4 §2,
-//! `IDEAL.md` §0). Keepers store ciphertext records only, never see
+//! The keeper: the server side of Logkeeper's segment wire (SPEC §2). Keepers store ciphertext records only, never see
 //! plaintext, and hold no keys.
 //!
 //! - `core`: the pure per-keeper segment state machine ([`Segments`]):

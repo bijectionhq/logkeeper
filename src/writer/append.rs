@@ -106,7 +106,7 @@ impl WriterCore {
                         plain_commit: record.plain_commit,
                     });
                 }
-                // HEADS-v1 H1: this batch is `(at - 1, last]`, and `previous`
+                // This batch is `(at - 1, last]`, and `previous`
                 // the chain at `at - 1` (`chain_base` for the first batch).
                 let chain = sealed_records
                     .iter()

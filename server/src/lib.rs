@@ -1,4 +1,4 @@
-//! The keeper binary's library (SPEC r4 §2): what the `logkeeper keeper`
+//! The keeper binary's library (SPEC §2): what the `logkeeper keeper`
 //! process wires together around a `logkeeper_keeper::SegmentStore`.
 //!
 //! - the keeper's [`Config`] (read from JSON, unknown fields refused; its

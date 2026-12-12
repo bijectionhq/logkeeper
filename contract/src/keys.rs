@@ -1,6 +1,6 @@
 //! Per-segment data keys (`IDEAL.md` §0.1): at genesis the sealer generates a
 //! fresh data key `K_S`, writes it create-only to the key home at
-//! `keys/<domain>/db/<db>/seg/<segment>` (SCALE-v1 S4) wrapped under the pool's
+//! `keys/<domain>/db/<db>/seg/<segment>` and wraps it under the pool's
 //! cached KEK, recording the head version its CAS expects, and seals
 //! every record payload under `K_S` with a random nonce before `append`.
 //! Keepers store ciphertext only and need no keys. Readers (`read`, `feed`,
@@ -125,7 +125,7 @@ pub struct ListedSegmentKey {
     /// KEK (R88). After a live move one database lists keys of several pools.
     pub pool: PoolId,
     /// The head version the creating genesis attempt's CAS expected
-    /// (KS-ORPHAN-v1), recorded in the key's envelope at `create`.
+    /// recorded in the key's envelope at `create`.
     pub expected: HeadVersion,
 }
 
@@ -135,7 +135,7 @@ pub struct ListedSegmentKey {
 /// `logkeeper_testkit::MemorySegmentKeys` for tests.
 ///
 /// `create`, `get` and `delete` name the database (`DbRef`): the key path is
-/// per database (SCALE-v1 S4), and the pool whose key-encryption key wraps
+/// per database, and the pool whose key-encryption key wraps
 /// `K_S` is `db.pool`. Callers pass the segment's own `genesis.db`, never the
 /// caller's pool: a node of pool `q` reads a moved predecessor's keys under
 /// KEK `p` (R88). `list` names the database id only: its prefix spans every
@@ -143,7 +143,7 @@ pub struct ListedSegmentKey {
 pub trait SegmentKeys: Send + Sync {
     /// Writes `key` create-only for `segment` of `db`, wrapped under the
     /// cached key-encryption key of `db.pool`, recording `expected`: the head
-    /// version the genesis attempt's CAS expects (KS-ORPHAN-v1). Refuses
+    /// version the genesis attempt's CAS expects. Refuses
     /// [`SegmentKeyError::Conflict`] if a key already exists, or
     /// [`SegmentKeyError::Punctured`] if deleted.
     fn create<'a>(
@@ -176,7 +176,7 @@ pub trait SegmentKeys: Send + Sync {
     /// the storage domain, found by listing `keys/<domain>/db/<db>/seg/` only:
     /// never another database's prefix. Each key reports the pool that wraps
     /// it, authenticated under that pool's KEK. A listing alone never licenses
-    /// a delete (KS-ORPHAN-v1): the caller decides each key from the head
+    /// a delete. Under the orphan-key rule in SPEC §1, the caller uses the head
     /// chain, across pools along a recorded `Moved` edge, and its `expected`.
     fn list<'a>(&'a self, db: DbId)
     -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>;

@@ -58,7 +58,7 @@ impl Live {
         seal_verifies(&self.genesis, self.id, seal)
     }
 
-    /// HEADS-v1 H2: `seal.previous` against this keeper's chain at
+    /// Checks `seal.previous` against this keeper's chain at
     /// `seal.previous_last`: held in `[base - 1, accepted]`, or in `extra`,
     /// the chains a request's new records reach (`extra[i]` at
     /// `accepted + 1 + i`).
@@ -74,7 +74,7 @@ impl Live {
         law::previous_admission(held.is_some(), held == Some(seal.previous))
     }
 
-    /// HEADS-v1 H2, H7: `digest` from the supplied seal disagrees with the
+    /// `digest` from the supplied seal disagrees with the
     /// keeper's records at `at`. Attach evidence only if a held seal signs a
     /// different digest at that position and the two seals equivocate.
     pub(super) fn evidence(&self, seal: &BatchSeal, at: Lsn, digest: Digest32) -> SegRefusal {
@@ -91,7 +91,7 @@ impl Live {
         SegRefusal::Equivocated { held }
     }
 
-    /// HEADS-v1 H1, H7: the held seal at `seal.last` that `seal` does not
+    /// The held seal at `seal.last` that `seal` does not
     /// re-sign (another `previous_last`, `previous` or `chain`,
     /// `law::reseal_admission`), which equivocates with it: the evidence of
     /// a definite `Equivocated`. `None` when no seal is held at that end or

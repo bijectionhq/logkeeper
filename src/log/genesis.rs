@@ -18,10 +18,9 @@ const GENESIS_ATTEMPTS: usize = 4;
 impl Log {
     /// Generates a fresh segment writer key and data key `K_S`, and writes
     /// `K_S` create-only to the key home **in parallel** with keeper genesis
-    /// (`IDEAL.md` §0.1), at `keys/<domain>/db/<db>/seg/<segment>` (SCALE-v1
-    /// S4). The key records `expected`, the head version the seal's CAS
-    /// expects (KS-ORPHAN-v1), so a later collector can decide it after a
-    /// crash from the key home alone.
+    /// (SPEC §1), at `keys/<domain>/db/<db>/seg/<segment>`. The envelope
+    /// records `expected`, the head version the seal's CAS expects, so a
+    /// later collector can check whether a crashed attempt became head.
     pub(super) async fn prepare(
         &self,
         db: &DbRef,

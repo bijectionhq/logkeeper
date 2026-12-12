@@ -150,7 +150,7 @@ pub fn may_store(repair: bool, fenced: bool) -> bool {
     repair == fenced
 }
 
-/// SPEC r4 §2.6: how much longer a fencer must wait here, in ms; zero
+/// How much longer a fencer must wait here, in ms; zero
 /// admits. The writer and a fence of a fenced segment never wait; anyone
 /// else waits until the writer has been silent for `quiet_ms`.
 #[cfg_attr(verus_keep_ghost, verus_spec(wait => ensures
@@ -231,7 +231,7 @@ pub fn repair_keeps(
 
 // ---- H: HEADS-v1 seal hash chain -----------------------------------------
 
-/// HEADS-v1 H2: what a keeper does with a seal's `previous` (the chain
+/// A keeper's decision about a seal's `previous` (the chain
 /// digest it names at the batch's `at - 1`).
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
@@ -246,7 +246,7 @@ pub enum PreviousAdmission {
     NotYet,
 }
 
-/// HEADS-v1 H2: the keeper's admission of a seal's `previous`. `held` is
+/// The keeper's admission of a seal's `previous`. `held` is
 /// whether the keeper holds its chain at the batch's `at - 1`; `matches`
 /// whether `previous` equals it (meaningless unless `held`).
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
@@ -264,7 +264,7 @@ pub fn previous_admission(held: bool, matches: bool) -> PreviousAdmission {
     }
 }
 
-/// HEADS-v1 H2: whether a keeper with records `[base, accepted]` (its chain
+/// Whether a keeper with records `[base, accepted]` (its chain
 /// held at `base - 1` too) holds its chain at `at - 1`. With
 /// [`held_prefix`]: an append that passed the position check
 /// (`held_prefix(accepted, at, len).is_some()`) and starts at or above
@@ -281,7 +281,7 @@ pub fn previous_held(base: u64, accepted: u64, at: u64, len: u64) -> bool {
     at >= 1 && base <= at && (at <= accepted || at - accepted == 1)
 }
 
-/// HEADS-v1 H1: the span `(previous_last, last]` of one writer seal.
+/// The span `(previous_last, last]` of one writer seal.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub struct SealSpan {
@@ -289,7 +289,7 @@ pub struct SealSpan {
     pub last: u64,
 }
 
-/// HEADS-v1 H1: a seal of a segment based at `base` is well formed iff its
+/// A seal of a segment based at `base` is well formed iff its
 /// batch starts at or above `base` (`previous_last >= base - 1`) and is not
 /// empty, except the empty beacon of a segment with no batch
 /// (`previous_last == last == base - 1`).
@@ -303,7 +303,7 @@ pub fn seal_span_valid(base: u64, previous_last: u64, last: u64) -> bool {
     starts && (previous_last < last || (previous_last == last && last < base && base - last == 1))
 }
 
-/// HEADS-v1 H8, H9: whether the seal spanning `(previous_last, last]` holds
+/// Whether the seal spanning `(previous_last, last]` holds
 /// position `at`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out == (previous_last < at && at <= last)
@@ -312,7 +312,7 @@ pub fn seal_holds(previous_last: u64, last: u64, at: u64) -> bool {
     previous_last < at && at <= last
 }
 
-/// HEADS-v1 H4: whether a seal spanning `(previous_last, last]` links onto
+/// Whether a seal spanning `(previous_last, last]` links onto
 /// the seal before it in a segment's ascending list, ending at `prev_last`:
 /// it starts where that one ends, ends later, and `linked` (its `previous`
 /// equals the earlier seal's `chain`).
@@ -341,7 +341,7 @@ pub fn recovery_bound(verified_through: u64, held: SealSpan, linked: bool) -> Op
     }
 }
 
-/// HEADS-v1 H7: two seals of one segment, both verifying under its writer
+/// Two seals of one segment, both verifying under its writer
 /// key, with spans `a` and `b`, equivocate iff (1) they end at one position
 /// and differ in `previous_last`, `previous`, `chain` or `plain_root`; or (2) one starts
 /// where the other ends and its `previous` is not the other's `chain`
@@ -387,7 +387,7 @@ pub fn seals_equivocate(
     }
 }
 
-/// HEADS-v1 H1, H7: what a keeper does with a seal sent at the `last` of a
+/// A keeper's decision about a seal sent at the `last` of a
 /// seal it already holds (a beacon, or a re-signed `committed_seal`).
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
@@ -401,7 +401,7 @@ pub enum ResealAdmission {
     Equivocation,
 }
 
-/// HEADS-v1 H1: a re-signature of a batch end keeps that end's
+/// A re-signature of a batch end keeps that end's
 /// `previous_last`, `previous`, `chain` and `plain_root`. `held_previous_last` and
 /// `sent_previous_last` are the two seals' `previous_last` at one `last`;
 /// `same_previous` compares `previous`. `same_chain` compares both `chain`
@@ -532,7 +532,7 @@ pub fn commit_after(seen: u64, offered: u64) -> u64 {
 
 // ---- Q: query ------------------------------------------------------------
 
-/// One keeper's query answer (SPEC r4 §2.5).
+/// One keeper's query answer.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub struct Answer {
@@ -618,7 +618,7 @@ pub fn summary_join(s: Summary, a: Answer) -> Summary {
     }
 }
 
-/// Q: the answer of a quorum's summary (SPEC r4 §2.5): `commit` is the
+/// In a quorum summary (SPEC §2.5), `commit` is the
 /// higher of min `accepted` and max `commit_seen`, and `last_masking` the
 /// max among records at or below `target`. Both are capped at `target`,
 /// so the answer is a position in the history it is at.
@@ -917,7 +917,7 @@ pub fn orphan_deletable(in_head_chain: bool, orphan_base: u64, installed_base: u
     !in_head_chain && orphan_base <= installed_base
 }
 
-/// W3, KS-ORPHAN-v1 (SCALE-v1 S4): after a winning CAS installed head
+/// Under the orphan-key rule in SPEC §1, after a winning CAS installs head
 /// version `head`, a `K_S` found by listing its database's key prefix may be
 /// deleted only if
 /// - no head, root or checkpoint reached from the installed head names its
@@ -1310,7 +1310,7 @@ mod tests {
         assert!(ambiguous.record_orphan && !ambiguous.fence_unused);
         assert!(orphan_deletable(false, 3, 3) && !orphan_deletable(true, 3, 3));
         assert!(!orphan_deletable(false, 4, 3));
-        // KS-ORPHAN-v1: a listed key needs every conjunct.
+        // A listed orphan key needs every conjunct.
         assert!(listed_orphan_deletable(false, 4, 5, false, 0));
         assert!(!listed_orphan_deletable(true, 4, 5, false, 0), "named");
         assert!(!listed_orphan_deletable(false, 5, 5, false, 0), "expected the installed head");

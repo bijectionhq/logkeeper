@@ -78,7 +78,7 @@ pub struct Segments {
     identity: KeeperIdentity,
     quiet_ms: u64,
     capacity: usize,
-    /// SCALE-v1.1 S7: takes no new segment (`Genesis` is refused
+    /// Takes no new segment while draining (`Genesis` is refused
     /// `Draining`); the segments it holds are served as before. Not
     /// persisted: the shell sets it from configuration or a signal.
     draining: bool,
@@ -261,7 +261,7 @@ impl Segments {
         self.quiet_ms
     }
 
-    /// S7: enters (or leaves) draining: while draining, a genesis of a
+    /// Enters or leaves draining. While draining, a genesis of a
     /// segment not already held is refused `Draining`, definitely.
     pub fn set_draining(&mut self, draining: bool) {
         self.draining = draining;

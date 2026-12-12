@@ -181,9 +181,8 @@ impl Log {
                 .sealed_predecessors(&installed, hot.as_ref(), old_writer.as_deref())
                 .await;
             let writer = self.install(segment, signer, data_key, predecessors);
-            // Winning CAS for `installed`: the orphaned K_S of `db` that
-            // KS-ORPHAN-v1 decides (listed from `db`'s prefix, outside the
-            // chain, their CAS decided below the new head) are deleted.
+            // After the winning CAS, collect keys from the database prefix
+            // that meet the orphan-key rule in SPEC §1.
             if after.delete_orphans {
                 self.drop_orphans(db, &installed, current.version).await;
             }

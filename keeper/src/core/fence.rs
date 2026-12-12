@@ -88,7 +88,7 @@ impl Segments {
                 law::seal_covers(from.0, len, seal.last.0, chain_matches, seal_valid)
             })
             .collect();
-        // HEADS-v1 H2: each covering seal's `previous` is the chain at its
+        // Each covering seal's `previous` is the chain at its
         // `previous_last`, held here or reached by the repair's records; one
         // whose `previous_last` is not held does not cover (not definite).
         let mut admitted = Vec::with_capacity(covered.len());

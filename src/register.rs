@@ -1,4 +1,4 @@
-//! The head register (SPEC r4 §3.1, L2): `head/<pool>/<hh>/<db>`, one
+//! The head register (SPEC §4): `head/<pool>/<hh>/<db>`, one
 //! object per database, written only by conditional put: create with
 //! `If-None-Match: *`, replace with `If-Match: <etag>`. It is the only
 //! mutable state that decides who writes.
