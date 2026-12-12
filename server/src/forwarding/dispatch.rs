@@ -10,9 +10,8 @@ use logkeeper_contract::{AdvanceStream, Scope};
 use logkeeper_keeper::{OwnerCatchup, SegmentStore, wall_us};
 use tokio::sync::{Semaphore, mpsc};
 
-use super::views::ActiveView;
+use super::{demand::PoolDemand, views::ActiveView};
 use crate::{
-    membership::PoolDemand,
     metrics::{ForwardingLane, ForwardingMetrics},
     range_policy::{self, RangeProposal, RateWork},
 };

@@ -12,17 +12,21 @@ const FORMAT: &[u8] = b"LK-PRESENCE\0";
 /// The signed address and liveness of one keeper store. Closing an expired
 /// session and renewing it compete on the same object tag.
 pub struct KeeperPresence {
-    pub hint: KeeperHint,
-    pub session: u128,
-    pub store_generation: u128,
-    pub renewed_ms: u64,
-    pub drift_ms: u64,
-    pub fenced_at: Option<u64>,
+    pub(crate) hint: KeeperHint,
+    pub(crate) session: u128,
+    pub(crate) store_generation: u128,
+    pub(crate) renewed_ms: u64,
+    pub(crate) drift_ms: u64,
+    pub(crate) fenced_at: Option<u64>,
     signature: IdentitySignature,
 }
 
 impl KeeperPresence {
-    pub fn ttl_ms(&self) -> u64 {
+    pub fn hint(&self) -> &KeeperHint {
+        &self.hint
+    }
+
+    pub(crate) fn ttl_ms(&self) -> u64 {
         self.hint.expires_at_ms.saturating_sub(self.renewed_ms)
     }
 

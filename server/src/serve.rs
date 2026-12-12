@@ -19,10 +19,7 @@ use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::Config,
-    forwarding, hints,
-    membership::{Membership, PoolDemand},
-    metrics,
+    config::Config, forwarding, forwarding::PoolDemand, hints, membership::Membership, metrics,
     service::KeeperService,
 };
 

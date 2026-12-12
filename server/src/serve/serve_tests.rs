@@ -22,7 +22,7 @@ use tokio_rustls::rustls::RootCertStore;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Config, membership::PoolDemand};
+use crate::{Config, forwarding::PoolDemand};
 
 fn pool_demand(scope: &logkeeper_contract::Scope) -> Arc<PoolDemand> {
     PoolDemand::new(

@@ -1,12 +1,7 @@
 //! Follow pool views on demand. All source numbering borrows the keeper's
 //! signed placement window; the directory records admissions and departures.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    io,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use logkeeper_contract::{
@@ -18,82 +13,12 @@ use logkeeper_proto::{
     KeeperPresence, LeaseDirectory, Objects, RangeId, RegisterError, ViewChanges, ViewFollower,
     ViewSnapshot, ViewUpdate,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::time::Instant;
 
 use crate::{
-    config::AdvanceDirectoryConfig,
-    forwarding::{DirectoryDiscovery, RoutingPublisher, RoutingUpdate},
+    forwarding::{DirectoryDiscovery, PoolDemand, RoutingPublisher, RoutingUpdate},
     metrics::{ForwardingLane, ForwardingMetrics},
 };
-
-/// A configured pool wakes on durable source work or authenticated discovery.
-pub(crate) struct PoolDemand {
-    cell: CellId,
-    allowed: BTreeSet<PoolId>,
-    work: Mutex<Demand>,
-    ready: Notify,
-}
-
-#[derive(Default)]
-struct Demand {
-    active: BTreeSet<PoolId>,
-    pending: BTreeSet<PoolId>,
-    last_request: HashMap<PoolId, Instant>,
-}
-
-impl PoolDemand {
-    pub(crate) fn new(config: &AdvanceDirectoryConfig, cell: &CellId) -> io::Result<Arc<Self>> {
-        let allowed: BTreeSet<_> = config.pools.iter().cloned().collect();
-        if allowed.is_empty() || allowed.iter().any(PoolId::is_reserved) {
-            return Err(invalid("advance_directory requires application pools"));
-        }
-        Ok(Arc::new(Self {
-            cell: cell.clone(),
-            allowed,
-            work: Mutex::default(),
-            ready: Notify::new(),
-        }))
-    }
-
-    pub(crate) fn request(&self, scope: &Scope) {
-        if scope.cell != self.cell || !self.allowed.contains(&scope.pool) {
-            return;
-        }
-        let mut work = self.work.lock().expect("pool demand");
-        work.last_request.insert(scope.pool.clone(), Instant::now());
-        if work.active.insert(scope.pool.clone()) {
-            work.pending.insert(scope.pool.clone());
-            self.ready.notify_one();
-        }
-    }
-
-    fn take(&self) -> BTreeSet<PoolId> {
-        std::mem::take(&mut self.work.lock().expect("pool demand").pending)
-    }
-
-    fn recent(&self, pool: &PoolId) -> bool {
-        self.work
-            .lock()
-            .expect("pool demand")
-            .last_request
-            .get(pool)
-            .is_some_and(|last| last.elapsed() < crate::forwarding::HANDOFF_GRACE)
-    }
-
-    fn retire(&self, pool: &PoolId) -> bool {
-        let mut work = self.work.lock().expect("pool demand");
-        if work
-            .last_request
-            .get(pool)
-            .is_some_and(|last| last.elapsed() < crate::forwarding::HANDOFF_GRACE)
-        {
-            return false;
-        }
-        work.last_request.remove(pool);
-        work.active.remove(pool);
-        true
-    }
-}
 
 pub(crate) struct Membership {
     objects: Arc<dyn Objects>,
@@ -138,17 +63,13 @@ impl Membership {
         };
         // One startup pass to recover assigned routes and retained source
         // work before any traffic. Dormant configured scopes open no follower.
-        for pool in this.demand.allowed.clone() {
+        let configured: Vec<_> = this.demand.configured().cloned().collect();
+        for pool in configured {
             let scope = this.scope(pool);
             if store.has_source_work(&scope) {
                 this.demand.request(&scope);
             } else if store.recorded_source_lease(&scope)?.is_some() {
-                this.demand
-                    .work
-                    .lock()
-                    .expect("pool demand")
-                    .active
-                    .insert(scope.pool.clone());
+                this.demand.recover(scope.pool.clone());
                 this.activate(scope, true);
             }
         }
@@ -157,7 +78,7 @@ impl Membership {
 
     fn scope(&self, pool: PoolId) -> Scope {
         Scope {
-            cell: self.demand.cell.clone(),
+            cell: self.demand.cell().clone(),
             pool,
         }
     }
@@ -174,12 +95,12 @@ impl Membership {
                 self.activate(self.scope(pool), false);
             }
             if self.views.is_empty() {
-                self.demand.ready.notified().await;
+                self.demand.changed().await;
                 continue;
             }
             self.refresh(store).await;
             tokio::select! {
-                () = self.demand.ready.notified() => {}
+                () = self.demand.changed() => {}
                 () = tokio::time::sleep(period) => {}
             }
         }
@@ -189,7 +110,7 @@ impl Membership {
         let identity = self.identity.as_ref();
         let objects = self.objects.as_ref();
         let presence =
-            match KeeperPresence::read(objects, &self.demand.cell, self.keeper, identity).await {
+            match KeeperPresence::read(objects, self.demand.cell(), self.keeper, identity).await {
                 Ok(presence) => presence,
                 Err(error) => {
                     self.routing.metrics.lease_failed(&error);
@@ -541,16 +462,30 @@ impl PoolView {
         if self
             .propose(objects, identity, store, now_ms, changes)
             .await?
-            && self.chain.current().members.binary_search(&member).is_ok()
         {
-            let lease = self
-                .leases
-                .current_lease(objects, identity, member, presence)
-                .await?;
-            store
-                .install_source_lease(self.scope.clone(), lease)
-                .map_err(store_error)?;
-            self.installed = Some(member);
+            // A helper can publish later deltas before our head CAS settles.
+            // Verify the live tip before granting the new local incarnation.
+            let update = refresh_source_view(
+                &mut self.chain,
+                objects,
+                identity,
+                store,
+                &self.scope,
+                &mut self.installed,
+            )
+            .await?;
+            if update != ViewUpdate::CatchingUp
+                && self.chain.current().members.binary_search(&member).is_ok()
+            {
+                let lease = self
+                    .leases
+                    .current_lease(objects, identity, member, presence)
+                    .await?;
+                store
+                    .install_source_lease(self.scope.clone(), lease)
+                    .map_err(store_error)?;
+                self.installed = Some(member);
+            }
         }
         Ok(())
     }

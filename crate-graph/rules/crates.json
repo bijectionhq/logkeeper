@@ -13,7 +13,7 @@
   {"id": "net-on-proto-and-contract", "from": ["logkeeper-net"], "to": ["logkeeper-proto", "logkeeper-contract"], "direct_allow": "to", "context": "product", "graphs": ["declared"]},
   {"id": "keeper-on-law-contract-proto", "from": ["logkeeper-keeper"], "to": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"], "context": "product", "graphs": ["declared"]},
   {"id": "server-on-keeper-and-net", "from": ["logkeeper-server"], "to": ["logkeeper-keeper", "logkeeper-net", "logkeeper-proto", "logkeeper-contract"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"], "context": "product", "graphs": ["declared"]},
-  {"id": "keyhome-on-contract-only", "from": ["keyhome"], "to": ["logkeeper-contract"], "direct_allow": "to", "context": "product", "graphs": ["declared"]},
+  {"id": "keyhome-on-contract-and-proto", "from": ["keyhome"], "to": ["logkeeper-contract", "logkeeper-proto"], "direct_allow": "to", "context": "product", "graphs": ["declared"]},
   {"id": "nothing-below-depends-on-logkeeper", "from": ["@libraries"], "to": ["logkeeper"], "context": "product", "graphs": ["declared"]}
  ]
 }

@@ -66,7 +66,7 @@ impl Advertiser {
         index_hint(
             hints,
             self.cell.as_str(),
-            &presence.hint,
+            presence.hint(),
             now_ms,
             &mut self.depth,
         )

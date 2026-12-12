@@ -5,7 +5,7 @@ use logkeeper_keeper::{Held, SegmentStore};
 use logkeeper_net::{Hold, SegmentService};
 use logkeeper_proto::{OwnerRequest, SegReply, SegRequest};
 
-use crate::membership::PoolDemand;
+use crate::forwarding::PoolDemand;
 
 /// A keeper's store as the connection's [`SegmentService`]: it decides each
 /// segment-wire request with the store, which persists it before the reply.

@@ -19,17 +19,18 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    membership::PoolDemand,
     metrics::{ForwardingLane, ForwardingMetrics},
     range_policy::{RangeProposal, RateWork},
 };
 
 // Forwarding turns make ordinary calls. A reader's held call may last longer.
+mod demand;
 mod dispatch;
 mod pacing;
 mod routes;
 mod views;
 
+pub(crate) use demand::PoolDemand;
 use dispatch::BATCH;
 use pacing::CONCURRENT;
 use views::ActiveView;
