@@ -270,7 +270,7 @@ Rust implementations.
 | `Logkeeper.Keeper.Retention` | Commit cut before WAL unlink in `keeper/src/store/checkpoint.rs` and `keeper/src/store/wal.rs` | Unverified |
 | `Logkeeper.Keeper.WireBytes` | Byte budget across body admission and response in `net/src/transport/budget.rs` | Unverified |
 | `Logkeeper.Keeper.WireStreams` | Stream decision and connection expiry in `net/src/transport/serve.rs` | Unverified |
-| `Logkeeper.KeeperDirectory` | Demand-driven hint resolution and placement in `src/node.rs` and `src/hints.rs` | Unverified |
+| `Logkeeper.KeeperDirectory` | Demand-driven hint resolution in `src/node.rs` and `src/hints.rs`, configured discovery in `net/src/transport/discovery.rs`, and the authenticated IPv6 endpoint set in `proto/src/directory/view_lease.rs` and `server/src/forwarding.rs` | Unverified |
 | `Logkeeper.LocalSegments` | Local writer, lease, and orphan state in `src/log/local.rs` | Unverified |
 | `Logkeeper.Plain.CoveredWal` | Plain seal binding across covered WAL replay in `keeper/src/store/change.rs` | Unverified |
 | `Logkeeper.Plain.Path` | Positional proof in `contract/src/plain.rs` | Unverified |
