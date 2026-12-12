@@ -1,106 +1,172 @@
-use std::collections::BTreeMap;
-
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use logkeeper_contract::{
-    Admit, BatchSeal, BoxFuture, DbRef, Digest32, EndCause, Feed, FenceCertificate, Fresh, Head, HeadReads, KeeperId, Lsn, Member,
-    Page, PlainBatch, Predecessor, QUORUM, Query, ReadResult, SegmentReads, Record, RecoveryBound, Refusal, SegmentId,
-    SegmentKeyError, SegmentRef, Versioned, chain_base, chain_step, feed_via, open_record_payload,
+    Admit, BatchSeal, BoxFuture, DbRef, Digest32, EndCause, Feed, FenceCertificate, Fresh, Head,
+    HeadReads, KeeperId, Lsn, Member, Page, PlainBatch, Predecessor, QUORUM, Query, ReadResult,
+    Record, RecoveryBound, Refusal, SegmentId, SegmentKeyError, SegmentReads, SegmentRef,
+    Versioned, chain_base, chain_step, feed_via, open_record_payload,
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
-use parking_lot::Mutex;
-use tokio::time::Instant;
+use tokio::{sync::Mutex, time::Instant};
 
 use super::{HeadAuthority, Log, SegmentReader, local::writer_epoch, segment_key_error};
+
+const CERTIFICATION_PAGES_PER_KEEPER: usize = 4;
+const CERTIFIED_BOUNDARIES: usize = 64;
 
 /// A recovered segment prefix whose end is proved by a quorum fence.
 /// Head publication can use it to inspect the proposed cut before the
 /// new head is visible to ordinary readers.
+///
+/// Open one position at a time per prefix. If an opening returns
+/// [`Refusal::Busy`], retry the same operation on this prefix to continue
+/// its certified walk. Each attempt checks at most four suffix pages per
+/// keeper, each requesting at most [`logkeeper_contract::MAX_APPEND_RECORDS`]
+/// ciphertext records. A prefix retains up to 64 certified boundaries
+/// besides the fenced end and one unfinished walk per keeper.
 pub struct FencedPrefix<'a> {
     reader: &'a SegmentReader,
     segment: &'a SegmentRef,
     end: Lsn,
-    // A boundary joins this index only after its entire suffix reaches an
-    // already certified boundary. The index is private to this certificate.
-    certified: Mutex<BTreeMap<Lsn, Digest32>>,
+    proof: Mutex<PrefixProof>,
 }
 
 impl FencedPrefix<'_> {
     pub async fn read(&self, from: Lsn, max: usize) -> ReadResult<Page> {
+        let mut proof = self.proof.try_lock().map_err(|_| Refusal::Busy)?;
         self.reader
-            .read_through(self.segment, from, max, self.end, true, Some(self))
+            .read_through(self.segment, from, max, self.end, true, Some(&mut proof))
             .await
     }
 
     pub async fn plain_batch(&self, at: Lsn) -> ReadResult<PlainBatch> {
+        let mut proof = self.proof.try_lock().map_err(|_| Refusal::Busy)?;
         self.reader
-            .plain_batch_through(self.segment, at, self.end, Some(self))
+            .plain_batch_through(self.segment, at, self.end, Some(&mut proof))
             .await
     }
+}
 
-    async fn certify(&self, keeper: KeeperId, opening: BatchSeal) -> ReadResult<()> {
-        let mut last = opening.last;
-        let mut chain = opening.chain;
-        let mut boundaries = Vec::new();
-        loop {
-            let (anchor, known) = {
-                let certified = self.certified.lock();
-                let (&at, &digest) = certified.range(last..).next().ok_or(Refusal::Corrupted)?;
-                (at, digest)
-            };
-            if anchor == last {
-                if known != chain {
-                    return Err(Refusal::Corrupted);
-                }
-                self.certified.lock().extend(boundaries);
-                return Ok(());
-            }
-            boundaries.push((last, chain));
-            let (seals, _) = self
-                .reader
-                .read_seal_page(
-                    self.segment,
-                    keeper,
-                    Lsn(last.0 + 1),
-                    anchor,
-                    logkeeper_contract::MAX_APPEND_RECORDS as u32,
-                    usize::MAX,
-                )
-                .await?;
-            if seals.is_empty() {
-                return Err(Refusal::Unreachable);
-            }
-            let count = seals.len();
-            for (index, seal) in seals.into_iter().enumerate() {
-                if !law::seal_link(last.0, seal.last.0, seal.previous_last.0, seal.previous == chain)
-                {
-                    return Err(Refusal::Corrupted);
-                }
-                last = seal.last;
-                chain = seal.chain;
-                if index + 1 < count {
-                    boundaries.push((last, chain));
-                }
-            }
-        }
+struct PrefixProof {
+    end: (Lsn, Digest32),
+    certified: VecDeque<(Lsn, Digest32)>,
+    pending: HashMap<KeeperId, SuffixWalk>,
+}
+
+#[derive(Clone, Copy)]
+struct SuffixWalk {
+    opening: BatchSeal,
+    last: Lsn,
+    chain: Digest32,
+}
+
+impl PrefixProof {
+    fn anchor(&self, last: Lsn) -> (Lsn, Digest32) {
+        self.certified
+            .iter()
+            .copied()
+            .filter(|&(at, _)| at >= last)
+            .min_by_key(|&(at, _)| at)
+            .unwrap_or(self.end)
     }
 
-    async fn certify_batch(&self, keeper: KeeperId, seal: BatchSeal) -> ReadResult<()> {
+    fn remember(&mut self, last: Lsn, chain: Digest32) {
+        if self.certified.len() == CERTIFIED_BOUNDARIES {
+            self.certified.pop_front();
+        }
+        self.certified.push_back((last, chain));
+    }
+
+    async fn certify(
+        &mut self,
+        reader: &SegmentReader,
+        segment: &SegmentRef,
+        keeper: KeeperId,
+        opening: BatchSeal,
+    ) -> ReadResult<()> {
+        let (anchor, known) = self.anchor(opening.last);
+        if anchor == opening.last {
+            return if known == opening.chain {
+                Ok(())
+            } else {
+                Err(Refusal::Corrupted)
+            };
+        }
+
+        let mut walk = self
+            .pending
+            .get(&keeper)
+            .copied()
+            .filter(|walk| walk.opening.reseals(&opening))
+            .unwrap_or(SuffixWalk {
+                opening,
+                last: opening.last,
+                chain: opening.chain,
+            });
+        let (anchor, known) = self.anchor(walk.last);
+        for _ in 0..CERTIFICATION_PAGES_PER_KEEPER {
+            if walk.last < anchor {
+                let (seals, _) = reader
+                    .read_seal_page(
+                        segment,
+                        keeper,
+                        Lsn(walk.last.0 + 1),
+                        anchor,
+                        logkeeper_contract::MAX_APPEND_RECORDS as u32,
+                        usize::MAX,
+                    )
+                    .await?;
+                if seals.is_empty() {
+                    return Err(Refusal::Unreachable);
+                }
+                for seal in seals {
+                    if !law::seal_link(
+                        walk.last.0,
+                        seal.last.0,
+                        seal.previous_last.0,
+                        seal.previous == walk.chain,
+                    ) {
+                        return Err(Refusal::Corrupted);
+                    }
+                    walk.last = seal.last;
+                    walk.chain = seal.chain;
+                }
+            }
+            if walk.last == anchor {
+                self.pending.remove(&keeper);
+                if walk.chain != known {
+                    return Err(Refusal::Corrupted);
+                }
+                self.remember(opening.last, opening.chain);
+                return Ok(());
+            }
+            // Only the cursor survives this page; it grants no read authority.
+            self.pending.insert(keeper, walk);
+        }
+        Err(Refusal::Busy)
+    }
+
+    async fn certify_batch(
+        &mut self,
+        reader: &SegmentReader,
+        segment: &SegmentRef,
+        keeper: KeeperId,
+        seal: BatchSeal,
+    ) -> ReadResult<()> {
         // Check the whole batch against ciphertext, including its initial
         // commitment prefix. A signed but differently rooted batch cannot
         // substitute for the opening returned by the ciphertext read.
-        let (seals, _) = self
-            .reader
+        let (seals, _) = reader
             .read_seal_page(
-                self.segment,
+                segment,
                 keeper,
                 Lsn(seal.previous_last.0 + 1),
                 seal.last,
-                logkeeper_proto::MAX_RECORDS,
+                logkeeper_contract::MAX_APPEND_RECORDS as u32,
                 1,
             )
             .await?;
@@ -111,7 +177,7 @@ impl FencedPrefix<'_> {
                 sent: Box::new(seal),
             });
         }
-        self.certify(keeper, *checked).await
+        self.certify(reader, segment, keeper, *checked).await
     }
 }
 
@@ -310,7 +376,7 @@ impl SegmentReader {
 
     async fn read_through(
         &self, segment: &SegmentRef, from: Lsn, max: usize, committed: Lsn, sealed: bool,
-        prefix: Option<&FencedPrefix<'_>>,
+        mut proof: Option<&mut PrefixProof>,
     ) -> ReadResult<Page> {
         let from = from.max(segment.genesis.base);
         if from > committed || max == 0 {
@@ -331,6 +397,7 @@ impl SegmentReader {
         let want = (committed.0 - from.0 + 1).min(ask as u64) as u32;
         let mut best: Vec<(Lsn, Record)> = Vec::new();
         let mut best_base_chain = chain_base(segment.id);
+        let mut walk_pending = false;
         let mut failure = Refusal::Unreachable;
         for member in &segment.genesis.members {
             match self
@@ -363,9 +430,13 @@ impl SegmentReader {
                     let Some(seal) = verified.last() else {
                         continue;
                     };
-                    if let Some(prefix) = prefix {
-                        match prefix.certify(member.keeper, *seal).await {
+                    if let Some(proof) = proof.as_deref_mut() {
+                        match proof.certify(self, segment, member.keeper, *seal).await {
                             Ok(()) => {}
+                            Err(Refusal::Busy) => {
+                                walk_pending = true;
+                                continue;
+                            }
                             Err(error @ Refusal::Equivocated { .. }) => return Err(error),
                             Err(error) => {
                                 failure = error;
@@ -390,7 +461,7 @@ impl SegmentReader {
             }
         }
         if best.is_empty() {
-            return Err(failure);
+            return Err(if walk_pending { Refusal::Busy } else { failure });
         }
         let mut end_chain = best_base_chain;
         let mut opened = Vec::with_capacity(best.len());
@@ -550,12 +621,13 @@ impl SegmentReader {
         segment: &SegmentRef,
         at: Lsn,
         committed: Lsn,
-        prefix: Option<&FencedPrefix<'_>>,
+        mut proof: Option<&mut PrefixProof>,
     ) -> ReadResult<PlainBatch> {
         if at < segment.genesis.base || at > committed {
             return Err(Refusal::NotFound);
         }
         let mut dropped = 0;
+        let mut walk_pending = false;
         let mut failure = Refusal::Unreachable;
         for member in segment.members() {
             match self.io.call(member.keeper, SegRequest::PlainBatch { segment: segment.id, at }).await {
@@ -568,9 +640,13 @@ impl SegmentReader {
                     if !batch.seal.matches_plain_commits(batch.commits.iter().copied()) {
                         return Err(plain_fault(segment, batch.seal));
                     }
-                    if let Some(prefix) = prefix {
-                        match prefix.certify_batch(member.keeper, batch.seal).await {
+                    if let Some(proof) = proof.as_deref_mut() {
+                        match proof.certify_batch(self, segment, member.keeper, batch.seal).await {
                             Ok(()) => {}
+                            Err(Refusal::Busy) => {
+                                walk_pending = true;
+                                continue;
+                            }
                             Err(error @ Refusal::Equivocated { .. }) => return Err(error),
                             Err(error) => {
                                 failure = error;
@@ -585,7 +661,13 @@ impl SegmentReader {
                 _ => {}
             }
         }
-        if dropped >= QUORUM { Err(Refusal::Punctured) } else { Err(failure) }
+        if walk_pending {
+            Err(Refusal::Busy)
+        } else if dropped >= QUORUM {
+            Err(Refusal::Punctured)
+        } else {
+            Err(failure)
+        }
     }
 
     /// One member's seal page, clipped at the caller's cut and verified
@@ -863,7 +945,11 @@ impl Log {
             reader: &self.segments,
             segment,
             end,
-            certified: Mutex::new(BTreeMap::from([(end, chain)])),
+            proof: Mutex::new(PrefixProof {
+                end: (end, chain),
+                certified: VecDeque::new(),
+                pending: HashMap::new(),
+            }),
         })
     }
 
