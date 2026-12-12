@@ -40,6 +40,7 @@ pub(super) struct Access {
     pub(super) closing: Option<Arc<RangeTransition>>,
 }
 
+#[derive(Debug)]
 pub(super) enum AccessError {
     MissingView,
     MissingStream,
