@@ -142,7 +142,7 @@ variable "pki" {
 
 variable "timings" {
   description = <<-EOT
-    Keeper timings (IMPLEMENTATION §2, SPEC r4 §5.5):
+    Keeper time limits and live segment capacity.
     - `quiet_ms`: the cell's writer silence `q`. Must equal the nodes' `q`
       (the RTDB cell's `keepers.q_ms` output).
     - `segment_expiry_secs`: an empty segment with no append for this long

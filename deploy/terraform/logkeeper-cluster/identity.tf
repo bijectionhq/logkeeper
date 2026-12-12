@@ -20,7 +20,7 @@ locals {
     validity_days     = var.pki.validity_days
   }
 
-  # The keepers' prefix in the registers bucket (SPEC r4 §5.1, §5.2).
+  # The keepers publish signed presence and placement hints under this prefix.
   keeper_prefix = "hint/${var.cell}/"
 }
 

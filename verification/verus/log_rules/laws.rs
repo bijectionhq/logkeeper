@@ -865,7 +865,7 @@ fn install_base_is_end_plus_one(head: HeadShape, next: NextShape, recovered: Rec
     }
 }
 
-// ---- SCALE-v1 rendezvous ranking -----------------------------------------
+// ---- Rendezvous ranking -----------------------------------------
 
 open spec fn rendezvous_precedes(scores: Seq<u64>, first: usize, second: usize) -> bool {
     scores[first as int] > scores[second as int]
@@ -1000,7 +1000,7 @@ fn rendezvous_walk_is_a_ranking(scores: &[u64], mut taken: Vec<bool>, passes: us
     ranked
 }
 
-// ---- SCALE-v1 bounded placement ------------------------------------------
+// ---- Bounded placement ------------------------------------------
 
 struct PlacementCandidate {
     rank: u32,
@@ -1206,7 +1206,7 @@ proof fn choose_active(
     }
 }
 
-// ---- SCALE-v1.1 draining genesis ------------------------------------------
+// ---- New segments on draining keepers ------------------------------------------
 
 #[derive(Clone, Copy)]
 enum GenesisSlot {
@@ -1313,7 +1313,7 @@ fn draining_reply_is_not_a_created_vote(
     (created, excluded, refusal, next)
 }
 
-// ---- SCALE-v1 witness reuse ------------------------------------------------
+// ---- Witness reuse ------------------------------------------------
 
 /// Rounded drift is monotone and grows by at most the elapsed increment.
 proof fn drift_increment_is_bounded(earlier: u64, later: u64, ppm: u64)
@@ -1388,7 +1388,7 @@ fn witness_reuse_bounded(lo: i64, hi: i64, elapsed: u64, reuse: u64, ppm: u64, m
     }
 }
 
-// ---- SCALE-v1 witness sampling --------------------------------------------
+// ---- Witness sampling --------------------------------------------
 
 /// The caller uses a limit of three for the distinct zone list and two for
 /// the keepers in each picked zone. Source indices break score ties.
@@ -1691,7 +1691,7 @@ fn witness_drops_one_stuck_answer(
     }
 }
 
-// ---- SCALE-v1.1 hint bucket splits ----------------------------------------
+// ---- Hint bucket splits ----------------------------------------
 
 open spec fn split_members(members: Set<u64>, depth: u32, side: bool) -> Set<u64> {
     Set::new(|hash: u64| members.contains(hash) && side_of(hash, depth) == side)
@@ -1732,7 +1732,7 @@ proof fn split_partitions(members: Set<u64>, depth: u32, parent: u64)
     };
 }
 
-// ---- SCALE-v1.1 bounded bucket descent ------------------------------------
+// ---- Bounded bucket descent ------------------------------------
 
 /// Arbitrary replies, including a split observed while initially ascending
 /// and a missing bucket after going down. Reserve one read for termination.
@@ -1934,7 +1934,7 @@ proof fn walk_without_root(trie: Map<(u32, u64), bool>, target: u64, depth: u32,
     }
 }
 
-// ---- HEADS-v1 keeper admission and batch coverage -------------------------
+// ---- Keeper admission and batch coverage -------------------------
 
 fn contiguous_holds_previous(base: u64, accepted: u64, at: u64, len: u64)
     requires
@@ -2199,7 +2199,7 @@ proof fn earlier_chains_agree_or_collide<D, R>(
     }
 }
 
-// ---- HEADS-v1 two-seal equivocation ---------------------------------------
+// ---- Equivocation between signed seals ---------------------------------------
 
 #[derive(Clone, Copy)]
 struct ModeledSeal {

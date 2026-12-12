@@ -19,7 +19,7 @@ the same fence certificate check, the same reader rule.
 * Per keeper and segment: `accepted` (`acc`), `fenced`, `commit_seen` (`cseen`). The keeper's
   chain digest is `chainTo (log S) (acc k S)`. `aacc` is the part of `accepted` the keeper
   admitted by `append` (before its fence); `repair` raises `acc` only, so a repaired record
-  never counts toward a commit (T1(c), SPEC r4 §2.4 step 4). `gone` marks a keeper that
+  never counts toward a commit (T1(c)). `gone` marks a keeper that
   restarted empty for a segment: it answers nothing for it again (`NotFound`).
 * The head register: `Hot S`, `Cold{through, root}`, `End` (terminal, possibly a declared
   loss) or `End{successor}` (`moved`, a pool move awaiting adopt), with a version that every
@@ -222,9 +222,9 @@ def Sys.init (root : Nat → R) (log0 : Nat → Nat → R) : Sys K W R X where
 def Committed (s : Sys K W R X) (S p : Nat) : Prop :=
   ∃ g, s.gen S = some g ∧ ∃ A, Quorum g.members A ∧ ∀ k ∈ g.members, A k = true → p ≤ s.aacc k S
 
-/-- A fence certificate of `S` with recovered end `E` (SPEC r4 §2.4, §7.2 step 6): a quorum
-`F` of members, each fenced, and `E` the max `accepted` over `F`. A fenced keeper's
-`accepted` is frozen, so its current value is its signed reply. -/
+/-- A fence certificate of `S` uses a quorum `F` of fenced members. The recovered
+end `E` is the maximum `accepted` over `F`. Each member's signed reply records its
+frozen `accepted`. -/
 def Cert (s : Sys K W R X) (S : Nat) (F : K → Bool) (E : Nat) : Prop :=
   ∃ g, s.gen S = some g ∧ Quorum g.members F ∧
     (∀ k ∈ g.members, F k = true → s.fenced k S = true ∧ s.acc k S ≤ E) ∧
@@ -351,7 +351,7 @@ def BatchSeal.Accepted (seal : BatchSeal D) (H : D → R → D) (d0 : D)
   seal.SpanValid base ∧ seal.previous = chainTo H d0 log seal.previousLast ∧
     seal.chain = chainTo H d0 log seal.last
 
-/-- HEADS-v1 H7, on two verified seals of one segment. Commit can vary when a seal is re-signed. -/
+/-- Equivocation between two verified seals of one segment. Commit can vary when a seal is re-signed. -/
 def BatchSeal.Equivocates (a b : BatchSeal D) : Prop :=
   if a.last = b.last then
     a.previousLast ≠ b.previousLast ∨ a.previous ≠ b.previous ∨ a.chain ≠ b.chain ∨ a.plainRoot ≠ b.plainRoot
@@ -514,10 +514,10 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R X → Sys K W R X → Pr
   | adopt (s : Sys K W R X) (last : Option Nat) (E : Nat) (root : Nat → R)
       (hh : s.head = .moved last E root) (hc : AdoptOk H d0 s last E root) :
       Step H d0 s { s with head := .cold E root, ver := s.ver + 1, now := s.now + 1 }
-  /-- **Declared loss** (`End{lost}`, SPEC r4 §3.3, operator only), the one CAS without a fence
-  quorum. `LossEvidence`: every member is gone for good (an empty restart, never undone) or
-  fenced (the surviving minority's certificate), and the survivors are not a quorum. The
-  durable checkpoint `c` (verified, at or above every sealed segment) becomes the history. -/
+  /-- Only an operator may declare loss (`End{lost}`), the one CAS without a fence quorum.
+  `LossEvidence` requires each member to have restarted empty permanently or to be fenced
+  under the surviving minority's certificate. The durable checkpoint `c` is verified at or
+  above every sealed segment and becomes the history. -/
   | declareLoss (s : Sys K W R X) (S : Nat) (g : Genesis K W) (c : Checkpoint D R)
       (hh : s.head = .hot S) (hg : s.gen S = some g)
       (hev : ∀ k ∈ g.members, s.gone k S = true ∨ s.fenced k S = true)

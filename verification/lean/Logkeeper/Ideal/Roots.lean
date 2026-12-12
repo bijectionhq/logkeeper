@@ -6,8 +6,8 @@ import Logkeeper.Ideal.Theorems
 IDEAL §0.2: every root names its basis, and the basis kinds are `Empty`, `Checkpoint(c)`,
 `Fork{parent: Checkpoint, cap}`, `Reroot{prev: Checkpoint, leaves}` and
 `Lost{durable: Checkpoint, evidence}`. A cold restore in place is a re-root of the current root
-with the `Restored` leaf (SPEC r4 §3.3, S6: `through + n`). A root's `records` are its object's
-records; `Admits` is the check a verifier runs on the root's digest and chain.
+with the `Restored` leaf. Folding `n` leaves advances `through` by `n`. A root's `records`
+are its object's records. The verifier uses `Admits` to check the root's digest and chain.
 -/
 
 namespace Logkeeper.Ideal

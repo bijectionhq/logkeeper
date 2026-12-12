@@ -41,8 +41,7 @@ theorem t1c_committed_le_end (hinj : ChainInjective H) {s : Sys K W R X}
   (reachable_inv hinj hs).committed_le_E hsr hc
 
 /-- **T1(a).** An acknowledged append on a segment later replaced by a seal is at or below the
-`E` that seal recorded. (Declared loss, the one CAS without a fence quorum, is not a step of
-this model: it is the exception SPEC r4 §7.2 names.) -/
+`E` that seal recorded. This bound requires a completed seal with quorum fence evidence. -/
 theorem t1a_acked_le_end (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {S p : Nat} {sr : SealRec K}
     (hack : Acked s S p) (hsr : s.sealed S = some sr) : p ≤ sr.E := by

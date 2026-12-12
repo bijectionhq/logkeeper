@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The keeper host's launcher (SPEC r4): mounts the instance store, mints or
-# loads the keeper's identity, writes the keeper config (`transport::Config`)
+# The host launcher mounts the instance store, mints or
+# loads the keeper's identity, writes the keeper config
 # and runs the keeper container. `logkeeper-keeper renew` is the host's
 # certificate renewer (SPEC §7.3), run by logkeeper-renew.service.
 set -euo pipefail

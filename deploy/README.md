@@ -176,7 +176,7 @@ together (`keeper-config.sh --update` rewrites the example).
   nodes place new segments on it from then on.
 - **Loss.** A failed instance is replaced by its group. The replacement is a
   new keeper: new disk, new UUID, new key. Writers whose segments had a
-  member there self-seal onto fresh members (SPEC r4 §3.3).
+  member there fence at a surviving quorum and self-seal onto fresh members.
 - **Restart.** `systemctl restart logkeeper` (or a reboot) keeps the
   identity and the data: they are on the instance store. Restart keepers of
   a cell one at a time, waiting until the restarted one answers scrapes

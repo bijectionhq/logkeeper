@@ -1,5 +1,6 @@
-# Logkeeper keeper alerts (SPEC r4). The keeper exports, at `metrics_listen`
-# (`/metrics`, port 9448 in the Terraform module), only:
+# Logkeeper keeper alerts use metrics exported at `metrics_listen`
+# (`/metrics`, port 9448 in the Terraform module). The following gauges
+# describe the keeper's health, capacity, clock and certificate.
 #   logkeeper_up             1 while the keeper answers
 #   logkeeper_segments_live  live segments the keeper holds
 #   logkeeper_witness_ahead_seconds  how far its last signed witness time is

@@ -81,9 +81,8 @@ controls `trim-saturates-at-max`, `trim-gate-passes-max`.
 Notes on the statements as shipped:
 
 - **Q, `commit`.** The shipped combination caps `commit` at `target`
-  (`min(max(min accepted, max commit_seen), target)`); SPEC r4 §2.5 states it uncapped. The
-  cap only lowers a value above `target`, which a fresh read would not use (it answers once
-  `commit ≥ target`), so T2 is unaffected. The law states the shipped form.
+  (`min(max(min accepted, max commit_seen), target)`). The cap only lowers values above
+  `target`. A fresh read answers once `commit ≥ target`, so T2 is unaffected.
 - **K4 and K7 across a drop.** A tombstone keeps the live segment's `accepted`,
   `commit_seen` and `last_masking` (and reports `base = accepted + 1`), so no scalar a keeper
   reports for a segment decreases when it is dropped, by `drop_segment` or by expiry. Verus
@@ -93,27 +92,30 @@ Notes on the statements as shipped:
   only its suffix above `accepted` is admitted by K1; a batch wholly held is acknowledged
   without storing.
 
-## Other r4 properties
+## Proof-walk and linearizability properties
 
 | ID | Property | Status | Evidence |
 | --- | --- | --- | --- |
-| P1 | r4 proof-walk model: a verified proof implies the record is in history | **Unverified** | `p1_proof_walk_sound` (below) |
-| T1, T2 | One writer at a time; fresh reads are linearizable (SPEC r4 §7) | **Unverified**: T1(a), T1(b), T1(c), T2(i), T2(iii) | The theorems below; the TLA+ findings in SPEC r4 §7.2 |
+| P1 | A verified proof implies the record is in history | **Unverified** | `p1_proof_walk_sound` (below) |
+| T1, T2 | One writer at a time and linearizable fresh reads | **Unverified**: T1(a), T1(b), T1(c), T2(i), T2(iii) | The theorems below and the TLA+ findings in the endgame model |
 
 ## Lean abstract §0 model
 
-`verification/lean/Logkeeper/Ideal` models one database under IDEAL §0 and SPEC r4 §2 to §4:
-keepers with per-segment `accepted`, `fenced`, `commit_seen` and a chain (the writer's chain
-cut at `accepted`), with the part admitted by `append` kept apart from what `repair` adds;
-segments with a writer key and a member list of any length `n`, quorum
-`> n/2`; a head register `Hot`/`Cold`/`End` (with or without a successor) whose CAS is one atomic step and bumps the
-version; `seal` = fence certificate on a quorum, `E` = its max `accepted`, the next value
-prepared at `E` (a genesis with `base = E + 1` and the chain at `E`, or a root with
-`through = E`), `(base .. E]` re-replicated on a quorum, then the CAS; `repair` (K5) of fenced
-members from records another member holds; declared loss with `LossEvidence`; keeper
-restarts with their durable state (K7: `commit_seen` may drop) and empty restarts; appends admitted by K1/K2 and the writer rule; the fresh-read
-rule; `Checkpoint { through, chain, root, evidence: Committed | Sealed }`; drop only with a
-verified checkpoint with `through ≥ E(S)`. `lake build` checks it and
+`verification/lean/Logkeeper/Ideal` models the segment, head and history of one database.
+Each keeper records `accepted`, `fenced`, `commit_seen` and the writer's chain through
+`accepted` per segment. The model tracks positions admitted by `append` separately from
+positions added by `repair`. A segment has a writer key and a member list of any length
+`n`, with quorum size `> n/2`. The head register is `Hot`, `Cold` or `End` with an
+optional successor. Its CAS is atomic and increments the version.
+
+A seal fences a quorum and recovers `E` as its maximum `accepted`. It prepares a successor
+genesis with `base = E + 1` and the chain at `E`, or a root with `through = E`. It
+re-replicates `(base .. E]` on a quorum before the CAS. The model covers repair of fenced
+members (K5), declared loss with `LossEvidence`, durable and empty restarts, append admission
+under K1/K2 and the writer rule, and the fresh-read rule. A durable restart can lower
+`commit_seen` (K7). Checkpoints contain `through`, `chain`, `root` and `Committed` or
+`Sealed` evidence. A drop requires a verified checkpoint with `through ≥ E(S)`.
+`lake build` checks the model and
 `verification/lean/audit_axioms.py` (CI, `proofs (lean)`) rejects `sorry`, `admit`, declared
 axioms and dependencies beyond `propext`, `Classical.choice` and `Quot.sound`.
 
@@ -150,8 +152,8 @@ acknowledge, fence, seal) showing the hypotheses are satisfiable.
   seals are facts only their signer's step creates, so signatures are unforgeable by
   construction.
 - **Declared loss** is a step (`Step.declareLoss`, operator only). T1(a) is stated for sealed
-  segments and `t1a_acked_in_history` excludes a lost segment: that is the exception SPEC r4
-  §7.2 names, and `loss_rpo` states exactly what is lost. A `Committed` checkpoint on a lost
+  segments and `t1a_acked_in_history` excludes a lost segment. The `loss_rpo` theorem states
+  which records can be lost. A `Committed` checkpoint on a lost
   segment counts only up to the durable point, and a `Sealed` checkpoint only with the
   certificate the winning CAS recorded (reachability from the head).
 - **Restarts.** A durable restart keeps records and `fenced` and may lower `commit_seen` (K7;
