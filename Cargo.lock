@@ -1574,6 +1574,7 @@ dependencies = [
  "rcgen",
  "serde",
  "serde_json",
+ "socket2",
  "subtle",
  "tempfile",
  "tokio",

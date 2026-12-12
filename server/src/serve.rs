@@ -7,15 +7,25 @@
 //! TLS, certificates and connections are `logkeeper-net`'s; the state
 //! machine and its store are `logkeeper-keeper`'s.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 
 use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId};
 use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
 use logkeeper_net::{
-    NodeIdentity, ReloadingIdentity, SegmentService, Standing, TransportBudget, Validity,
+    Family, NodeIdentity, ReloadingIdentity, SegmentService, Standing, TransportBudget, Validity,
     serve_connection,
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use logkeeper_proto::{addresses_encodable, canonical_addresses};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -29,11 +39,19 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 impl Config {
     /// Open the segment store (ciphertext only, zero keys) and serve the
-    /// segment wire on `listener` until `stop`, hot-reloading the identity
+    /// segment wire on every one of `listeners` ([`Config::bind`]: `listen`,
+    /// dual-stack for `[::]`, then `extra_listen`) until `stop`, hot-reloading the identity
     /// whenever its certificate, private key, or CA files change on disk
     /// (SPEC §7.2). The host renews the certificate; the keeper reports where
     /// it stands (SPEC §7.3).
-    pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
+    pub async fn serve(
+        self,
+        listeners: Vec<TcpListener>,
+        stop: CancellationToken,
+    ) -> io::Result<()> {
+        if listeners.is_empty() {
+            return Err(invalid("a keeper serves at least one listener"));
+        }
         let budget = TransportBudget::from_mib(self.in_flight_memory_mib)?;
         let metrics = metrics::bind(
             self.metrics_listen,
@@ -61,7 +79,7 @@ impl Config {
             &self,
             &cell,
             &reloading,
-            &listener,
+            &listeners,
             &segments,
             &forwarding_metrics,
             &stop,
@@ -82,7 +100,7 @@ impl Config {
             demand,
         }) as Arc<dyn SegmentService>;
         accept_connections(
-            &listener,
+            &listeners,
             &reloading,
             &service,
             &cell,
@@ -301,7 +319,7 @@ async fn start_hints(
     config: &Config,
     cell: &CellId,
     identity: &Arc<ReloadingIdentity>,
-    listener: &TcpListener,
+    listeners: &[TcpListener],
     segments: &Arc<SegmentStore>,
     forwarding_metrics: &Arc<metrics::ForwardingMetrics>,
     stop: &CancellationToken,
@@ -310,41 +328,51 @@ async fn start_hints(
     if let Some(hints) = config.hints.clone() {
         use hints::{Advertiser, FileObjects};
         use logkeeper_net::S3Objects;
-        let (objects, address, local): (Arc<dyn logkeeper_proto::Objects>, _, _) = match (
-            &hints.bucket,
-            &hints.directory,
-            hints.advertise,
-        ) {
-            (Some(bucket), None, Some(address)) => {
-                let bucket = bucket
-                    .strip_prefix("s3://")
-                    .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
-                    .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
-                (
-                    Arc::new(S3Objects::from_env_default_https(bucket.to_owned()).await),
-                    address,
-                    false,
-                )
-            }
-            (None, Some(directory), None) => {
-                let address = listener.local_addr()?;
-                if !directory.is_absolute() || !address.ip().is_loopback() {
+        let (objects, addresses, local): (Arc<dyn logkeeper_proto::Objects>, Vec<String>, _) =
+            match (&hints.bucket, &hints.directory, hints.advertise) {
+                (Some(bucket), None, advertise) if !advertise.is_empty() => {
+                    let bucket = bucket
+                        .strip_prefix("s3://")
+                        .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
+                        .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
+                    (
+                        Arc::new(S3Objects::from_env_default_https(bucket.to_owned()).await),
+                        advertise,
+                        false,
+                    )
+                }
+                (None, Some(directory), advertise) if advertise.is_empty() => {
+                    // A loopback keeper advertises each of its listeners,
+                    // `::1` as well as `127.0.0.1`.
+                    let addresses = listeners
+                        .iter()
+                        .map(TcpListener::local_addr)
+                        .collect::<io::Result<Vec<SocketAddr>>>()?;
+                    if !directory.is_absolute()
+                        || !addresses.iter().all(|address| address.ip().is_loopback())
+                    {
+                        return Err(invalid(
+                            "hints.directory requires an absolute path and loopback listeners",
+                        ));
+                    }
+                    (
+                        Arc::new(FileObjects(directory.clone())),
+                        addresses.iter().map(SocketAddr::to_string).collect(),
+                        true,
+                    )
+                }
+                _ => {
                     return Err(invalid(
-                        "hints.directory requires an absolute path and a loopback listener",
+                        "a keeper hint requires either a bucket and advertise addresses or a file directory",
                     ));
                 }
-                (
-                    Arc::new(FileObjects(directory.clone())),
-                    address.to_string(),
-                    true,
-                )
-            }
-            _ => {
-                return Err(invalid(
-                    "a keeper hint requires either a bucket and advertise address or a file directory",
-                ));
-            }
-        };
+            };
+        let addresses = canonical_addresses(addresses);
+        if !addresses_encodable(&addresses) {
+            return Err(invalid(
+                "hints.advertise takes 1 to 16 distinct non-empty host:port addresses",
+            ));
+        }
         let keeper = KeeperId(identity.node().0);
         let drift_ms = config
             .advance_directory
@@ -354,7 +382,7 @@ async fn start_hints(
             cell: cell.clone(),
             keeper,
             zone: config.zone.clone(),
-            address,
+            addresses,
             ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
             drift_ms,
             capacity: config.capacity,
@@ -386,6 +414,7 @@ async fn start_hints(
                 demand.clone(),
                 routing,
                 segments,
+                Family::of(config.listen.ip()),
             )?;
             let segments = segments.clone();
             let stop = stop.clone();
@@ -449,9 +478,29 @@ async fn start_hints(
     Ok(None)
 }
 
+/// The next connection on any of `listeners`, polling them round-robin from
+/// `next` so a busy listener does not starve the others. Cancel safe.
+async fn accept_any(
+    listeners: &[TcpListener],
+    next: &mut usize,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    std::future::poll_fn(|cx| {
+        let count = listeners.len();
+        for offset in 0..count {
+            let at = (*next + offset) % count;
+            if let Poll::Ready(accepted) = listeners[at].poll_accept(cx) {
+                *next = (at + 1) % count;
+                return Poll::Ready(accepted);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn accept_connections(
-    listener: &TcpListener,
+    listeners: &[TcpListener],
     reloading: &ReloadingIdentity,
     service: &Arc<dyn SegmentService>,
     cell: &CellId,
@@ -460,6 +509,7 @@ async fn accept_connections(
     budget: &TransportBudget,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
+    let mut next = 0;
     let result = loop {
         tokio::select! {
             () = stop.cancelled() => break Ok(()),
@@ -471,7 +521,7 @@ async fn accept_connections(
                 }
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
-            accepted = listener.accept() => {
+            accepted = accept_any(listeners, &mut next) => {
                 let socket = match accepted {
                     Ok((socket, _)) => socket,
                     Err(error) => {

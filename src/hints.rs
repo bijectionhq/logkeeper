@@ -391,7 +391,7 @@ mod tests {
         KeeperHint::of(
             KeeperId(k),
             Zone::new(format!("z{}", k % zones)).unwrap(),
-            format!("h:{k}"),
+            [format!("h:{k}")],
             HintState::Active,
             10_000,
             100,
@@ -535,7 +535,7 @@ mod tests {
         let store = std::sync::Arc::new(cell(3_000, 3).await);
         let lookup = MemberLookup::new(store.clone(), CellId::new("c").unwrap(), zones(3));
         let first = lookup.hint(KeeperId(1_234), 1).await.unwrap().unwrap();
-        assert_eq!(first.address, "h:1234");
+        assert_eq!(first.addresses, vec!["h:1234".to_owned()]);
         let cold = store.reset().0;
         assert!(cold <= 3 * law::MEMBER_LOOKUP_READS as usize, "{cold} GETs");
         assert_eq!(lookup.hint(KeeperId(1_234), 1).await.unwrap(), Some(first));

@@ -1817,7 +1817,7 @@ impl ScaleCell {
         let hint = KeeperHint::of(
             keeper,
             self.zone_of[&keeper].clone(),
-            format!("{:032x}", keeper.0),
+            [format!("{:032x}", keeper.0)],
             state,
             expires,
             1_000,

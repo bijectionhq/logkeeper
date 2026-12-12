@@ -297,7 +297,9 @@ anything beyond the writer and in-scope requests below.
 ### 2.3 Liveness Hints
 
 Keepers optionally publish a `KeeperHint` in the registers bucket every
-third of its TTL. A zone's buckets form a binary trie over the keeper hash.
+third of its TTL. A hint carries every address the keeper serves at (a
+dual-stack keeper lists its IPv4 and IPv6 addresses); a node dials its
+preferred family first and falls back to the other. A zone's buckets form a binary trie over the keeper hash.
 A bucket is named by its bit prefix `hint/<cell>/<zone>/b<p>/`. Its
 `_members` summary is either a leaf of at most `MAX_BUCKET_MEMBERS` hints
 or a split containing the depth. The stable advertisement is stored at
@@ -832,7 +834,9 @@ hash over the scope, range and birth identity and the admitted keeper
 membership. Retained directory state authorizes closed-range service
 through its retention and grace rules.
 
-A keeper signs one cell advertisement for its placement address and liveness.
+A keeper signs one cell advertisement for its placement addresses (every
+address it serves at, IPv4 and IPv6) and liveness; forwarding dials the
+addresses it signed and nothing else.
 An admission in a pool binds its source incarnation to that keeper session and
 durable store generation. Numbering requires the admission in the current
 view and a confirmed advertisement within its drift-adjusted deadline.

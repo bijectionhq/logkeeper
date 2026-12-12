@@ -13,8 +13,9 @@ pub mod wire;
 
 pub use hint::{
     BucketMembers, BucketSummary, HINT_HASH_BITS, HintBucket, HintState, KeeperHint,
-    MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MEMBERS_OBJECT, hint_bucket_prefix, hint_hash,
-    hint_members_key, hint_object_key, hint_prefix, hint_zone_prefix,
+    MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MAX_HINT_ADDRESSES, MEMBERS_OBJECT, addresses_encodable,
+    canonical_addresses, hint_bucket_prefix, hint_hash, hint_members_key,
+    hint_object_key, hint_prefix, hint_zone_prefix,
 };
 pub use hint_trie::{index_hint, join_leaf, walk_leaf};
 pub use objects::{Bucket, Condition, Objects, RegisterError, Tag, TaggedObject, Versioning};

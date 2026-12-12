@@ -265,7 +265,7 @@ render_config() {
         hints: {
             cell,
             bucket: ("s3://" + .registers_bucket),
-            advertise: $address,
+            advertise: [$address],
             ttl_secs: .hint_ttl_secs
         }
     } + (if .advance_directory == null then {} else {

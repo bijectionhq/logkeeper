@@ -3,6 +3,7 @@
 use std::{collections::HashMap, io, num::NonZeroUsize, sync::Arc};
 
 use logkeeper_contract::{BoxFuture, CellId, KeeperId, NodeId, Zone};
+use logkeeper_net::Family;
 use logkeeper_proto::KeeperHint;
 use parking_lot::Mutex;
 
@@ -21,16 +22,34 @@ fn now_ms() -> u64 {
 
 /// A live hint wins over the immutable seed. An unknown address falls back
 /// to the configured zones' member lookup and shares its expiry cache.
+/// `locate` gives every address of a keeper (a dual-stack keeper's IPv4 and
+/// IPv6 ones); the transport dials the `prefer` family first.
 pub struct HintDiscovery {
-    addresses: HashMap<KeeperId, String>,
+    addresses: HashMap<KeeperId, Vec<String>>,
     lookup: MemberLookup,
+    prefer: Family,
 }
 
 impl HintDiscovery {
-    pub fn new(seed: impl IntoIterator<Item = (KeeperId, String)>, lookup: MemberLookup) -> Self {
+    /// `seed`: fixed addresses, a keeper listed once per address. `prefer`:
+    /// the node's configured family, by default the family of its own
+    /// address if it has one, else IPv4 ([`Family::preferred_by`]).
+    pub fn new(
+        seed: impl IntoIterator<Item = (KeeperId, String)>,
+        lookup: MemberLookup,
+        prefer: Family,
+    ) -> Self {
+        let mut addresses: HashMap<KeeperId, Vec<String>> = HashMap::new();
+        for (keeper, address) in seed {
+            let known = addresses.entry(keeper).or_default();
+            if !known.contains(&address) {
+                known.push(address);
+            }
+        }
         Self {
-            addresses: seed.into_iter().collect(),
+            addresses,
             lookup,
+            prefer,
         }
     }
 
@@ -41,19 +60,19 @@ impl HintDiscovery {
 }
 
 impl logkeeper_net::Discovery for HintDiscovery {
-    fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>> {
+    fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<Vec<String>>> {
         let now = now_ms();
         let known = self
             .lookup
             .cached(keeper, now)
-            .map(|hint| hint.address)
+            .map(|hint| hint.addresses)
             .or_else(|| self.addresses.get(&keeper).cloned());
         Box::pin(async move {
-            if let Some(address) = known {
-                return Ok(address);
+            if let Some(addresses) = known {
+                return Ok(addresses);
             }
             match self.lookup.hint(keeper, now).await {
-                Ok(Some(hint)) => Ok(hint.address),
+                Ok(Some(hint)) => Ok(hint.addresses),
                 Ok(None) => Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "no hint names this keeper",
@@ -61,6 +80,10 @@ impl logkeeper_net::Discovery for HintDiscovery {
                 Err(error) => Err(io::Error::other(format!("keeper hint lookup: {error:?}"))),
             }
         })
+    }
+
+    fn prefer(&self) -> Family {
+        self.prefer
     }
 }
 
@@ -79,6 +102,7 @@ impl KeeperDirectory {
         zones: Vec<Zone>,
         buckets: NonZeroUsize,
         seed: impl IntoIterator<Item = (KeeperId, String)>,
+        prefer: Family,
     ) -> io::Result<Self> {
         if zones.is_empty() {
             return Err(invalid(
@@ -87,7 +111,7 @@ impl KeeperDirectory {
         }
         let lookup = MemberLookup::new(hints, cell, zones);
         Ok(Self {
-            discovery: Arc::new(HintDiscovery::new(seed, lookup)),
+            discovery: Arc::new(HintDiscovery::new(seed, lookup, prefer)),
             buckets,
             depths: Mutex::default(),
         })
@@ -168,58 +192,86 @@ mod tests {
                 Vec::new(),
                 NonZeroUsize::MIN,
                 [],
+                Family::Ipv4,
             )
             .is_err()
         );
     }
 
-    /// `HintDiscovery::learn`: an address learned from a hint resolves
-    /// through `Discovery::locate` while the hint is live, wins over the
-    /// seed's, keeps the later-expiring hint, and stops resolving once its
-    /// hint has expired.
+    /// `HintDiscovery::learn`: the addresses learned from a hint resolve
+    /// through `Discovery::locate` while the hint is live, all of them for a
+    /// dual-stack keeper, win over the seed's, keep the later-expiring hint,
+    /// and stop resolving once its hint has expired.
     #[tokio::test]
     async fn learned_addresses_resolve_through_locate() {
         use logkeeper_proto::HintState;
 
-        let hint = |keeper: u128, address: &str, expires_at_ms: u64| {
+        let hint = |keeper: u128, addresses: &[&str], expires_at_ms: u64| {
             KeeperHint::of(
                 KeeperId(keeper),
                 Zone::new("a").unwrap(),
-                address,
+                addresses.iter().copied(),
                 HintState::Active,
                 expires_at_ms,
                 10,
             )
         };
+        let owned = |addresses: &[&str]| -> Vec<String> {
+            addresses.iter().map(|address| (*address).to_owned()).collect()
+        };
         let far = u64::MAX / 2;
-        let seeded = || {
+        let seeded = |prefer| {
             HintDiscovery::new(
-                [(KeeperId(1), "seed:1".to_owned())],
+                [
+                    (KeeperId(1), "seed:1".to_owned()),
+                    (KeeperId(1), "[fd00::1]:1".to_owned()),
+                ],
                 MemberLookup::new(
                     Arc::new(EmptyHints),
                     CellId::new("c").unwrap(),
                     vec![Zone::new("a").unwrap()],
                 ),
+                prefer,
             )
         };
-        let discovery = seeded();
-        assert_eq!(discovery.locate(KeeperId(1)).await.unwrap(), "seed:1");
+        let discovery = seeded(Family::Ipv6);
+        assert_eq!(discovery.prefer(), Family::Ipv6);
+        assert_eq!(
+            discovery.locate(KeeperId(1)).await.unwrap(),
+            owned(&["seed:1", "[fd00::1]:1"])
+        );
         let unknown = discovery.locate(KeeperId(2)).await.unwrap_err();
         assert_eq!(unknown.kind(), io::ErrorKind::NotFound);
 
-        discovery.learn([hint(1, "learned:1", far), hint(2, "learned:2", far)]);
-        assert_eq!(discovery.locate(KeeperId(1)).await.unwrap(), "learned:1");
-        assert_eq!(discovery.locate(KeeperId(2)).await.unwrap(), "learned:2");
+        discovery.learn([
+            hint(1, &["learned:1"], far),
+            hint(2, &["[fd00::2]:2", "10.0.0.2:2"], far),
+        ]);
+        assert_eq!(
+            discovery.locate(KeeperId(1)).await.unwrap(),
+            owned(&["learned:1"])
+        );
+        assert_eq!(
+            discovery.locate(KeeperId(2)).await.unwrap(),
+            owned(&["10.0.0.2:2", "[fd00::2]:2"])
+        );
 
         // An older hint (expiring earlier) does not replace a newer one.
-        discovery.learn([hint(2, "old:2", far - 1)]);
-        assert_eq!(discovery.locate(KeeperId(2)).await.unwrap(), "learned:2");
+        discovery.learn([hint(2, &["old:2"], far - 1)]);
+        assert_eq!(
+            discovery.locate(KeeperId(2)).await.unwrap(),
+            owned(&["10.0.0.2:2", "[fd00::2]:2"])
+        );
 
         // An expired hint resolves nothing: keeper 3 is unknown, keeper 1
         // falls back to its seed.
-        let fresh = seeded();
-        fresh.learn([hint(1, "gone:1", 1), hint(3, "gone:3", 1)]);
-        assert_eq!(fresh.locate(KeeperId(1)).await.unwrap(), "seed:1");
+        let fresh = seeded(Family::Ipv4);
+        assert_eq!(fresh.prefer(), Family::Ipv4);
+        fresh.learn([hint(1, &["gone:1"], 1), hint(3, &["gone:3"], 1)]);
+        assert_eq!(
+            fresh.locate(KeeperId(1)).await.unwrap(),
+            owned(&["seed:1", "[fd00::1]:1"])
+        );
         assert_eq!(
             fresh.locate(KeeperId(3)).await.unwrap_err().kind(),
             io::ErrorKind::NotFound

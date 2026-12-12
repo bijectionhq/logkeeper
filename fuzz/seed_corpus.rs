@@ -24,7 +24,7 @@ fn write_hint_seeds() -> io::Result<()> {
     let active = KeeperHint::of(
         KeeperId(1),
         Zone::new("a").unwrap(),
-        "keeper-a:1234",
+        ["keeper-a:1234", "[fd00::a]:1234"],
         HintState::Active,
         5_000,
         10,
@@ -33,7 +33,7 @@ fn write_hint_seeds() -> io::Result<()> {
     let draining = KeeperHint::of(
         KeeperId(2),
         Zone::new("a").unwrap(),
-        "keeper-b:1234",
+        ["keeper-b:1234"],
         HintState::Draining,
         5_000,
         0,

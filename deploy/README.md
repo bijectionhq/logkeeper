@@ -133,12 +133,12 @@ unknown fields:
 | Field | Value |
 | --- | --- |
 | `keeper` | The UUID minted at first boot, also in the certificate |
-| `listen`, `metrics_listen` | `0.0.0.0:5448`, `127.0.0.1:9448` (host networking) |
+| `listen`, `metrics_listen` | `0.0.0.0:5448`, `127.0.0.1:9448` (host networking). `listen: "[::]:5448"` binds one dual-stack socket (IPv4 and IPv6); the optional `extra_listen` list adds listeners where one socket cannot serve both families |
 | `data` | `/var/lib/logkeeper/data`: the keeper's WAL (under `segments/`) on the instance store |
 | `zone` | The instance's availability zone |
 | `certificate`, `private_key`, `ca` | The keeper's CA-issued identity and the cell CA. Fence replies are signed with this identity; there is no fence key |
 | `quiet_ms`, `segment_expiry_secs`, `capacity` | From `timings` |
-| `hints` | `cell`, `bucket` (`s3://<registers bucket>`), `advertise` (`<private IP>:5448`), `ttl_secs` (`timings.hint_ttl_secs`) |
+| `hints` | `cell`, `bucket` (`s3://<registers bucket>`), `advertise` (a list of every `host:port` the keeper is reachable at; this module renders `["<private IPv4>:5448"]`, a dual-stack host lists its IPv6 address too), `ttl_secs` (`timings.hint_ttl_secs`) |
 
 The runtime always uses full durability. `in_flight_memory_mib` configures a
 shared request and reply budget across all connections. Identity reloads

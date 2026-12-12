@@ -8,7 +8,7 @@ use logkeeper_contract::{
     CellId, IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SourceIncarnation,
 };
 use logkeeper_keeper::SegmentStore;
-use logkeeper_net::{ReloadingIdentity, Transport, connect};
+use logkeeper_net::{Family, ReloadingIdentity, Transport, connect};
 use logkeeper_proto::{
     KeeperPresence, LeaseDirectory, Objects, RangeId, RegisterError, ViewChanges, ViewFollower,
     ViewSnapshot, ViewUpdate,
@@ -27,6 +27,8 @@ pub(crate) struct Membership {
     keeper: KeeperId,
     demand: Arc<PoolDemand>,
     routing: RoutingPublisher,
+    /// The address family this keeper dials its peers' addresses in first.
+    prefer: Family,
 }
 
 struct PoolView {
@@ -52,6 +54,7 @@ impl Membership {
         demand: Arc<PoolDemand>,
         routing: RoutingPublisher,
         store: &SegmentStore,
+        prefer: Family,
     ) -> io::Result<Self> {
         let mut this = Self {
             objects,
@@ -60,6 +63,7 @@ impl Membership {
             keeper,
             demand,
             routing,
+            prefer,
         };
         // One startup pass to recover assigned routes and retained source
         // work before any traffic. Dormant configured scopes open no follower.
@@ -86,7 +90,9 @@ impl Membership {
     fn activate(&mut self, scope: Scope, recovering: bool) {
         self.views
             .entry(scope.pool.clone())
-            .or_insert_with(|| PoolView::new(scope, &self.objects, &self.identity, recovering));
+            .or_insert_with(|| {
+                PoolView::new(scope, &self.objects, &self.identity, recovering, self.prefer)
+            });
     }
 
     pub(crate) async fn run(mut self, store: &SegmentStore, period: Duration) {
@@ -164,12 +170,14 @@ impl PoolView {
         objects: &Arc<dyn Objects>,
         identity: &Arc<ReloadingIdentity>,
         recovering: bool,
+        prefer: Family,
     ) -> Self {
         let verifier: Arc<dyn logkeeper_contract::IdentityVerifier> = identity.clone();
         let discovery = Arc::new(DirectoryDiscovery::new(
             scope.clone(),
             objects.clone(),
             verifier,
+            prefer,
         ));
         let (certificate, identity_revision) = identity.current_with_revision();
         let transport = connect(certificate, discovery.clone());
@@ -643,7 +651,7 @@ mod tests {
         let hint = KeeperHint::of(
             lease.member.keeper,
             Zone::new("a").unwrap(),
-            "127.0.0.1:5448",
+            ["127.0.0.1:5448"],
             HintState::Active,
             lease.deadline_ms(),
             1,

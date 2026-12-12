@@ -180,7 +180,7 @@ fn publish(
     let hint = KeeperHint::of(
         lease.member.keeper,
         logkeeper_contract::Zone::new("a").unwrap(),
-        "127.0.0.1:5448",
+        ["127.0.0.1:5448"],
         HintState::Active,
         lease.deadline_ms(),
         1,

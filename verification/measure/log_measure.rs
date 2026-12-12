@@ -171,6 +171,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         let cfg = Config {
             keeper: uuid::Uuid::from_u128(k),
             listen: addr,
+            extra_listen: Vec::new(),
             in_flight_memory_mib: 256,
             metrics_listen: None,
             metrics_bearer_token_file: None,
@@ -187,7 +188,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             advance_directory: None,
             identity_reload_ms: 60_000,
         };
-        servers.push(tokio::spawn(cfg.serve(listener, stop.clone())));
+        servers.push(tokio::spawn(cfg.serve(vec![listener], stop.clone())));
     }
 
     let (primary, secondary, kms): (

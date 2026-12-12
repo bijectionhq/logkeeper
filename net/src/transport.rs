@@ -33,8 +33,11 @@
 //! again, reaching the keeper's renewal.
 //!
 //! Clients reach keepers through a [`Discovery`] (`<uuid>.<domain>:5448` in
-//! DNS deployments) and check that the answering certificate names the
-//! keeper they asked for in the `keepers` pool.
+//! DNS deployments), which gives every address a keeper serves at, IPv4 and
+//! IPv6 alike; a node dials its preferred [`Family`] first and falls back to
+//! the other. Whichever address answers, the client checks that the
+//! answering certificate names the keeper it asked for in the `keepers`
+//! pool: identity is the URI SANs, never an address.
 
 mod budget;
 mod client;
@@ -53,7 +56,7 @@ mod verify;
 
 pub use budget::TransportBudget;
 pub use client::connect;
-pub use discovery::{Discovery, KEEPER_PORT, StaticDiscovery};
+pub use discovery::{Discovery, Family, KEEPER_PORT, StaticDiscovery};
 pub use identity::ReloadingIdentity;
 pub use serve::{KeeperAcceptor, serve_connection};
 pub use verify::CaIdentityVerifier;

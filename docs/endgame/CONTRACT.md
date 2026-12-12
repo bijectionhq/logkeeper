@@ -462,7 +462,7 @@ eligible owners establish that the required replay position has expired.
 | TLS ALPN | `logkeeper/kernel/3` | [Transport framing](../../net/src/kwire.rs) |
 | Segment requests and replies | `wire::VERSION = 0xDB` | [Wire](../../proto/src/wire.rs) |
 | Keeper store and WAL events | `wire::STORE_VERSION = 2` follows each seven-byte keeper file kind and prefixes each event body. WAL frames distinguish segment, advance, note and forget records by kind. | [Keeper store](../../keeper/src/store/format.rs), [WAL record kinds](../../keeper/src/store/change.rs) and [wire](../../proto/src/wire.rs) |
-| Placement hint and trie summary | `"logkeeper/keeper-hint/v7\0"` and `"logkeeper/hint-bucket/v1\0"` | [Hint](../../proto/src/hint.rs) |
+| Placement hint and trie summary | `"logkeeper/keeper-hint/v8\0"` (the keeper's whole address set: a u16 count of 1 to 16, then each `host:port` as a u16 length and bytes, sorted and distinct; v7's single address is not read) and `"logkeeper/hint-bucket/v1\0"` | [Hint](../../proto/src/hint.rs) |
 | Directory delta, head and source admission | `LKVIEW03`, `LKVHEAD3` and `LKGRANT1` | [View codec](../../proto/src/directory/view/codec.rs) and [source admission](../../proto/src/directory/view_lease.rs) |
 | Signed keeper advertisement | `LK-PRESENCE` | [Keeper presence](../../proto/src/presence.rs) |
 | Key-home envelopes | `RKH1` live envelope, `RKX1` tombstone | [Key home](../../keyhome/src/home.rs) |

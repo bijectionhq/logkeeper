@@ -41,8 +41,8 @@ pub use segment::{Hold, SegmentService, answer_segment, call};
 pub use certificate::{CallerError, Named, NodeIdentity, caller, named};
 #[cfg(feature = "tls")]
 pub use transport::{
-    CaIdentityVerifier, Discovery, KEEPER_PORT, KeeperAcceptor, ReloadingIdentity, StaticDiscovery,
-    TransportBudget, connect, serve_connection,
+    CaIdentityVerifier, Discovery, Family, KEEPER_PORT, KeeperAcceptor, ReloadingIdentity,
+    StaticDiscovery, TransportBudget, connect, serve_connection,
 };
 
 /// The HTTP transport an embedding process passes to Logkeeper's AWS clients.

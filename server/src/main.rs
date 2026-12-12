@@ -1,6 +1,5 @@
 use std::process::ExitCode;
 
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "Usage: logkeeper keeper --config FILE [--parent-stdin]";
@@ -54,7 +53,8 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
             _ => return Err(USAGE.into()),
         };
         let config = logkeeper_server::Config::read(std::path::Path::new(file))?;
-        let listener = TcpListener::bind(config.listen).await?;
+        // `listen` (dual-stack for `[::]`) and every `extra_listen`.
+        let listeners = config.bind()?;
         let cancellation = CancellationToken::new();
         if parent_stdin {
             let parent = cancellation.clone();
@@ -63,7 +63,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
                 parent.cancel();
             })?;
         }
-        let serving = config.serve(listener, cancellation.clone());
+        let serving = config.serve(listeners, cancellation.clone());
         tokio::pin!(serving);
         tokio::select! {
             result = &mut serving => result?,

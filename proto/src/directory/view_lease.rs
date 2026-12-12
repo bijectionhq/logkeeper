@@ -133,13 +133,15 @@ impl LeaseDirectory {
         Ok(from_presence(member, presence))
     }
 
-    /// Resolve an assignment with the same signed address placement publishes.
-    pub async fn endpoint(
+    /// Resolve an assignment with the same signed addresses placement
+    /// publishes: every address of the keeper (IPv4 and IPv6 of a
+    /// dual-stack keeper), canonical.
+    pub async fn endpoints(
         &self,
         objects: &dyn Objects,
         verifier: &dyn IdentityVerifier,
         member: SourceIncarnation,
-    ) -> Result<Option<String>, RegisterError> {
+    ) -> Result<Option<Vec<String>>, RegisterError> {
         let Some((record, _)) = self.load(objects, verifier, member).await? else {
             return Ok(None);
         };
@@ -150,7 +152,7 @@ impl LeaseDirectory {
         Ok(presence
             .fenced_at
             .is_none()
-            .then_some(presence.hint.address))
+            .then_some(presence.hint.addresses))
     }
 
     async fn presence(

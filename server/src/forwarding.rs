@@ -10,7 +10,7 @@ use logkeeper_contract::{
     AdvanceStream, BoxFuture, IdentityVerifier, KeeperId, Scope, SourceIncarnation,
 };
 use logkeeper_keeper::{SegmentStore, SourceCut, wall_us};
-use logkeeper_net::{Discovery, Transport};
+use logkeeper_net::{Discovery, Family, Transport};
 use logkeeper_proto::{LeaseDirectory, Objects};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
@@ -42,6 +42,8 @@ pub(crate) struct DirectoryDiscovery {
     verifier: Arc<dyn IdentityVerifier>,
     leases: LeaseDirectory,
     members: std::sync::RwLock<Arc<[SourceIncarnation]>>,
+    /// The family of this keeper's own `listen` address.
+    prefer: Family,
 }
 
 impl DirectoryDiscovery {
@@ -49,12 +51,14 @@ impl DirectoryDiscovery {
         scope: Scope,
         objects: Arc<dyn Objects>,
         verifier: Arc<dyn IdentityVerifier>,
+        prefer: Family,
     ) -> Self {
         Self {
             objects,
             verifier,
             leases: LeaseDirectory::new(scope),
             members: Default::default(),
+            prefer,
         }
     }
 
@@ -64,7 +68,8 @@ impl DirectoryDiscovery {
 }
 
 impl Discovery for DirectoryDiscovery {
-    fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>> {
+    /// Every address of the keeper's signed presence, IPv4 and IPv6.
+    fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<Vec<String>>> {
         Box::pin(async move {
             let member = {
                 let members = self.members.read().expect("directory members");
@@ -76,7 +81,7 @@ impl Discovery for DirectoryDiscovery {
                 members[at]
             };
             self.leases
-                .endpoint(self.objects.as_ref(), self.verifier.as_ref(), member)
+                .endpoints(self.objects.as_ref(), self.verifier.as_ref(), member)
                 .await
                 .map_err(|error| {
                     io::Error::other(format!("keeper directory admission: {error:?}"))
@@ -89,6 +94,10 @@ impl Discovery for DirectoryDiscovery {
                 })
         })
     }
+
+    fn prefer(&self) -> Family {
+        self.prefer
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +107,8 @@ mod tests {
     use logkeeper_proto::{Condition, HintState, KeeperHint, KeeperPresence, hint_object_key};
     use logkeeper_testkit::{MemoryHints, TestIdentities};
 
+    /// Every address of the signed presence resolves, a dual-stack keeper's
+    /// IPv4 and IPv6 alike; an unsigned rewrite resolves nothing.
     #[tokio::test]
     async fn forwarding_resolves_only_the_endpoint_authenticated_by_keeper_presence() {
         let scope = Scope {
@@ -115,14 +126,20 @@ mod tests {
             scope.cell.clone(),
             PoolId::new(PoolId::KEEPERS).unwrap(),
         );
-        let address = "127.0.0.1:5448";
+        let addresses = ["[::1]:5448", "127.0.0.1:5448"];
         let objects = Arc::new(MemoryHints::new());
-        let directory = DirectoryDiscovery::new(scope.clone(), objects.clone(), identities.clone());
+        let directory = DirectoryDiscovery::new(
+            scope.clone(),
+            objects.clone(),
+            identities.clone(),
+            Family::Ipv6,
+        );
+        assert_eq!(directory.prefer(), Family::Ipv6);
         directory.set_members(&[member]);
         let mut hint = KeeperHint::of(
             keeper,
             Zone::new("a").unwrap(),
-            address,
+            addresses,
             HintState::Active,
             110,
             1,
@@ -151,11 +168,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(directory.locate(keeper).await.unwrap(), address);
+        assert_eq!(
+            directory.locate(keeper).await.unwrap(),
+            vec!["127.0.0.1:5448".to_owned(), "[::1]:5448".to_owned()]
+        );
 
         let key = hint_object_key(scope.cell.as_str(), keeper);
         let (_, tag) = objects.get(&key).await.unwrap().unwrap();
-        hint.address = "127.0.0.1:5449".to_owned();
+        hint.addresses = vec!["127.0.0.1:5449".to_owned()];
         objects
             .put_if(&key, hint.bytes().unwrap().into(), Condition::Matches(tag))
             .await

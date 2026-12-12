@@ -684,6 +684,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     let cfg = Config {
         keeper: uuid::Uuid::from_u128(10),
         listen: addr,
+        extra_listen: Vec::new(),
         in_flight_memory_mib: 256,
         metrics_listen: None,
         metrics_bearer_token_file: None,
@@ -700,7 +701,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         advance_directory: None,
         identity_reload_ms: 20,
     };
-    let server = tokio::spawn(cfg.serve(listener, stop.clone()));
+    let server = tokio::spawn(cfg.serve(vec![listener], stop.clone()));
 
     let client_id = keeper(&issuer, &roots, 99, "p");
     let discovery = Arc::new(StaticDiscovery::new([(KeeperId(10), addr.to_string())]));
@@ -848,6 +849,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
         Config {
             keeper: uuid::Uuid::from_u128(10),
             listen: addr,
+            extra_listen: Vec::new(),
             in_flight_memory_mib: 256,
             metrics_listen: None,
             metrics_bearer_token_file: None,
@@ -864,7 +866,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
             advance_directory: None,
             identity_reload_ms: 1000,
         }
-        .serve(listener, stop.clone()),
+        .serve(vec![listener], stop.clone()),
     );
     let port = |identity: &NodeIdentity| {
         TransportPort::new(connect(
@@ -991,6 +993,135 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
     server.await.unwrap().unwrap();
 }
 
+/// A keeper listening on `[::]` is one dual-stack socket: a node reaches it
+/// over `127.0.0.1` and over `::1`, either preference, and the TLS identity
+/// check is the same over both families: the answering certificate's URN
+/// SANs, never an IP. A host without IPv6 skips.
+#[tokio::test]
+async fn a_dual_stack_keeper_answers_as_itself_over_ipv4_and_ipv6() {
+    use logkeeper_contract::{
+        DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId, Predecessor,
+        SegmentGenesis,
+    };
+    use logkeeper_net::Family;
+
+    if TcpListener::bind("[::1]:0").await.is_err() {
+        eprintln!("skipped: this host has no IPv6 loopback");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (issuer, ca_pem_str, roots) = ca_pem();
+    let (cert, key) = cert_pem(&issuer, 10, PoolId::KEEPERS);
+    let paths = ["keeper.pem", "keeper.key", "ca.pem"].map(|name| dir.path().join(name));
+    for (path, body) in paths.iter().zip([&cert, &key, &ca_pem_str]) {
+        std::fs::write(path, body).unwrap();
+    }
+    let [certificate, private_key, ca_path] = paths;
+    let config = Config {
+        keeper: uuid::Uuid::from_u128(10),
+        listen: "[::]:0".parse().unwrap(),
+        extra_listen: Vec::new(),
+        in_flight_memory_mib: 256,
+        metrics_listen: None,
+        metrics_bearer_token_file: None,
+        data: dir.path().join("data"),
+        zone: Zone::new("z1").unwrap(),
+        certificate,
+        private_key,
+        ca: ca_path,
+        quiet_ms: 100,
+        capacity: 128,
+        draining: false,
+        segment_expiry_secs: 3600,
+        hints: None,
+        advance_directory: None,
+        identity_reload_ms: 1000,
+    };
+    let listeners = config.bind().unwrap();
+    assert_eq!(listeners.len(), 1);
+    let port = listeners[0].local_addr().unwrap().port();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(config.serve(listeners, stop.clone()));
+
+    let v4 = format!("127.0.0.1:{port}");
+    let v6 = format!("[::1]:{port}");
+    let writer = issue(&issuer, &roots, 20, "c", "p", &[]);
+    let dial = |keeper: u128, addresses: &[&String], prefer: Family| {
+        TransportPort::new(connect(
+            writer.clone(),
+            Arc::new(
+                StaticDiscovery::new(
+                    addresses
+                        .iter()
+                        .map(|address| (KeeperId(keeper), (*address).clone())),
+                )
+                .preferring(prefer),
+            ),
+        ))
+    };
+    let k10 = ContractKeeperId(10);
+    let genesis = SegmentGenesis {
+        format: LOG_FORMAT,
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
+        feed_key: logkeeper_contract::FeedKey::default(),
+        db: DbRef {
+            cell: CellId::new("c").unwrap(),
+            pool: PoolId::new("p").unwrap(),
+            db: DbId(1),
+        },
+        writer: writer.key_digest(),
+        writer_node: NodeId(writer.node().0),
+        segment_key: [3; 32],
+        base: Lsn(1),
+        predecessor: Predecessor::Empty,
+        members: (10..=12)
+            .map(|k| Member {
+                keeper: ContractKeeperId(k),
+                zone: Zone::new(format!("z{}", k - 9)).unwrap(),
+            })
+            .collect(),
+        masking_base: Lsn(0),
+        nonce: segment_nonce(1),
+    };
+    let segment = genesis.id();
+
+    // Created over IPv6, then read over IPv4: one keeper, one socket.
+    assert_eq!(
+        dial(10, &[&v6], Family::Ipv6)
+            .call(k10, SegRequest::Genesis { genesis })
+            .await,
+        Ok(SegReply::Created)
+    );
+    assert!(matches!(
+        dial(10, &[&v4], Family::Ipv4)
+            .call(k10, SegRequest::Query { segment })
+            .await,
+        Ok(SegReply::State(_))
+    ));
+    // Both addresses advertised, either preference.
+    for prefer in [Family::Ipv4, Family::Ipv6] {
+        assert!(matches!(
+            dial(10, &[&v4, &v6], prefer)
+                .call(k10, SegRequest::Query { segment })
+                .await,
+            Ok(SegReply::State(_))
+        ));
+    }
+    // Over either family, a node that dialed keeper 11 at keeper 10's
+    // address refuses the answer: identity is the certificate's node SAN.
+    for (address, prefer) in [(&v6, Family::Ipv6), (&v4, Family::Ipv4)] {
+        assert!(
+            dial(11, &[address], prefer)
+                .call(ContractKeeperId(11), SegRequest::Query { segment })
+                .await
+                .is_err()
+        );
+    }
+
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
     let dir = tempfile::tempdir().unwrap();
@@ -1025,6 +1156,7 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
     let refused = Config {
         keeper: uuid::Uuid::from_u128(10),
         listen: addr,
+        extra_listen: Vec::new(),
         in_flight_memory_mib: 256,
         metrics_listen: None,
         metrics_bearer_token_file: None,
@@ -1041,7 +1173,7 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
         advance_directory: None,
         identity_reload_ms: 1000,
     }
-    .serve(listener, CancellationToken::new())
+    .serve(vec![listener], CancellationToken::new())
     .await;
     assert!(refused.is_err());
     // That a client refuses such a server: `logkeeper_net::transport`'s tests.

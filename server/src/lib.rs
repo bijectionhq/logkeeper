@@ -3,14 +3,14 @@
 //!
 //! - the keeper's [`Config`] (read from JSON, unknown fields refused; its
 //!   [`HintConfig`]) and
-//!   [`Config::serve`]: the segment store, the identity reload, hint and
+//!   [`Config::bind`] (its listeners) and [`Config::serve`]: the segment store, the identity reload, hint and
 //!   metrics tasks, and the accept loop over `logkeeper-net`, which reaches
 //!   the store through `logkeeper_net::SegmentService`;
 //! - `hints`: the keeper's advertising round;
 //! - `metrics`: the Prometheus exporter.
 //!
 //! The modules are private; this root is the API: the binary runs
-//! [`Config::serve`] and nothing else.
+//! [`Config::bind`] and [`Config::serve`] and nothing else.
 //!
 //! Server side only: it never links `keyhome` or the `logkeeper` client
 //! (CRATE-GRAPH R1, R2).

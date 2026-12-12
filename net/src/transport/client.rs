@@ -13,7 +13,7 @@ use tokio_rustls::{
 use webpki::KeyUsage;
 
 use super::{
-    discovery::Discovery,
+    discovery::{Discovery, dial},
     peer::PeerExpiry,
     pool::{Lease, Pools},
 };
@@ -74,10 +74,14 @@ impl Client {
     async fn open(&self, keeper: KeeperId, tls: ClientTls) -> Result<Opened, TransportError> {
         let connector = tls.connector.map_err(TransportError::Protocol)?;
         let channel = timeout(CONNECT_TIMEOUT, async {
-            let address = self.discovery.locate(keeper).await?;
-            let socket = TcpStream::connect(address).await?;
+            // Every address of the keeper, the node's preferred family
+            // first, until one accepts.
+            let addresses = self.discovery.locate(keeper).await?;
+            let socket = dial(&addresses, self.discovery.prefer()).await?;
             socket.set_nodelay(true)?;
-            // The verifier checks the keeper's URI identity; SNI is unused.
+            // The verifier checks the keeper's URI identity, never an
+            // address or IP SAN, so every family is checked alike; SNI is
+            // unused.
             let name = ServerName::try_from("logkeeper").expect("valid placeholder name");
             connector.connect(name, socket).await
         })

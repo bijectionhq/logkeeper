@@ -13,7 +13,9 @@
   "hints": {
     "cell": "cell-a",
     "bucket": "s3://cell-a-reg-111122223333-eu-west-1",
-    "advertise": "10.0.1.17:5448",
+    "advertise": [
+      "10.0.1.17:5448"
+    ],
     "ttl_secs": 30
   },
   "advance_directory": {
