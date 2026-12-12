@@ -94,6 +94,7 @@ impl Advertiser {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use logkeeper_contract::PoolId;
     use logkeeper_keeper::{KeeperIdentity, StoreSettings};
     use logkeeper_proto::{
         BucketMembers, BucketSummary, Condition, MAX_BUCKET_MEMBERS, hint_object_key, hint_members_key,

@@ -33,6 +33,7 @@ mod views;
 pub(crate) use demand::PoolDemand;
 use dispatch::BATCH;
 use pacing::CONCURRENT;
+pub(crate) use pacing::HANDOFF_GRACE;
 use views::ActiveView;
 pub(crate) use views::RoutingUpdate;
 

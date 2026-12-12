@@ -1565,6 +1565,7 @@ name = "logkeeper-server"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "futures",
  "logkeeper-contract",
  "logkeeper-keeper",
  "logkeeper-net",

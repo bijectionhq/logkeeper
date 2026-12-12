@@ -14,6 +14,7 @@ use logkeeper_testkit::TestIdentities;
 use super::*;
 use crate::directory::view::RangeId;
 use crate::directory::view_lease::KeeperLease;
+use crate::{HintState, KeeperHint, KeeperPresence};
 
 type PublishSuccessor = Box<dyn FnOnce(ViewLink) -> SignedView + Send>;
 

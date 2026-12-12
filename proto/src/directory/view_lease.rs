@@ -8,6 +8,7 @@ use logkeeper_contract::{
 
 use crate::directory::view::directory_prefix;
 use crate::objects::{Condition, Objects, RegisterError, Tag};
+use crate::KeeperPresence;
 
 const MAGIC: &[u8] = b"LKGRANT1";
 
