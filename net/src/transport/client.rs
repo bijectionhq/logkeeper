@@ -1,6 +1,6 @@
 //! The mutual-TLS implementation of the keeper transport.
 
-use std::{io, pin::pin, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, pin::pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, Caller, IdentityId, KeeperId, NodeId};
@@ -72,22 +72,44 @@ struct Client {
 
 impl Client {
     async fn open(&self, keeper: KeeperId, tls: ClientTls) -> Result<Opened, TransportError> {
-        let connector = tls.connector.map_err(TransportError::Protocol)?;
-        let channel = timeout(CONNECT_TIMEOUT, async {
-            // Every address of the keeper, the node's preferred family
-            // first, until one accepts.
-            let addresses = self.discovery.locate(keeper).await?;
-            let socket = dial(&addresses, self.discovery.prefer()).await?;
-            socket.set_nodelay(true)?;
-            // The verifier checks the keeper's URI identity, never an
-            // address or IP SAN, so every family is checked alike; SNI is
-            // unused.
-            let name = ServerName::try_from("logkeeper").expect("valid placeholder name");
-            connector.connect(name, socket).await
+        let connector = tls
+            .connector
+            .as_ref()
+            .map_err(|error| TransportError::Protocol(error.clone()))?;
+        timeout(CONNECT_TIMEOUT, async {
+            let addresses = self
+                .discovery
+                .locate(keeper)
+                .await
+                .map_err(|_| TransportError::Unreachable)?;
+            dial(&addresses, self.discovery.prefer(), |address| {
+                self.open_address(keeper, address, connector, &tls.roots)
+            })
+            .await
         })
         .await
         .map_err(|_| TransportError::TimedOut)?
-        .map_err(|_| TransportError::Unreachable)?;
+    }
+
+    async fn open_address(
+        &self,
+        keeper: KeeperId,
+        address: SocketAddr,
+        connector: &TlsConnector,
+        roots: &RootCertStore,
+    ) -> Result<Opened, TransportError> {
+        let socket = TcpStream::connect(address)
+            .await
+            .map_err(|_| TransportError::Unreachable)?;
+        socket
+            .set_nodelay(true)
+            .map_err(|_| TransportError::Unreachable)?;
+        // The verifier checks the keeper URI identity for every address.
+        let name = ServerName::try_from("logkeeper").expect("valid placeholder name");
+        let channel = connector
+            .connect(name, socket)
+            .await
+            .map_err(|_| TransportError::Unreachable)?;
         let (_, session) = channel.get_ref();
         if session.alpn_protocol() != Some(ALPN) {
             return Err(TransportError::Protocol("keeper ALPN mismatch".into()));
@@ -103,18 +125,14 @@ impl Client {
                 "the answering certificate names another keeper or cell".into(),
             ));
         }
-        let peer = PeerExpiry::verified(&tls.roots, chain, KeyUsage::server_auth(), wall_ms())
+        let peer = PeerExpiry::verified(roots, chain, KeyUsage::server_auth(), wall_ms())
             .map_err(|error| TransportError::Protocol(error.to_string()))?;
-        let (sender, connection) = timeout(
-            CONNECT_TIMEOUT,
-            h2::client::Builder::new()
-                .enable_push(false)
-                .max_header_list_size(HEADER_LIMIT)
-                .handshake(channel),
-        )
-        .await
-        .map_err(|_| TransportError::TimedOut)?
-        .map_err(|error| StreamError::H2(error).transport())?;
+        let (sender, connection) = h2::client::Builder::new()
+            .enable_push(false)
+            .max_header_list_size(HEADER_LIMIT)
+            .handshake(channel)
+            .await
+            .map_err(|error| StreamError::H2(error).transport())?;
         Ok((sender, connection, peer))
     }
 

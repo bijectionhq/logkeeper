@@ -1,15 +1,23 @@
 //! Explicit keeper addresses, and the order a node dials them in.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    time::Duration,
 };
 
+use futures::{StreamExt, stream::FuturesUnordered};
 use logkeeper_contract::{BoxFuture, KeeperId};
-use tokio::net::TcpStream;
+use tokio::time::{Instant, sleep_until};
 
-use crate::certificate::{invalid, parse_node};
+use crate::{
+    certificate::{invalid, parse_node},
+    client::TransportError,
+};
+
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 /// The port every keeper serves the kernel wire on.
 pub const KEEPER_PORT: u16 = 5448;
@@ -48,8 +56,8 @@ pub trait Discovery: Send + Sync {
     /// at least one, in any order.
     fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<Vec<String>>>;
 
-    /// The family this node dials first; it falls back to the other
-    /// family's addresses when every preferred one fails to connect.
+    /// The family this node tries first when both families are ready.
+    /// The other family can start while the first attempt is pending.
     fn prefer(&self) -> Family;
 }
 
@@ -120,90 +128,88 @@ impl Discovery for StaticDiscovery {
     }
 }
 
-/// The order a node tries `addresses` in: each once, those of `prefer`
-/// first, each family in the order given.
-pub(super) fn dial_order(addresses: Vec<SocketAddr>, prefer: Family) -> Vec<SocketAddr> {
-    let mut ordered: Vec<SocketAddr> = Vec::with_capacity(addresses.len());
+/// Race complete connection attempts. Known addresses can start while
+/// names resolve. Alternate families, starting with the preferred ready
+/// address, and start the next attempt early when none remain in flight.
+pub(super) async fn dial<T, F>(
+    addresses: &[String],
+    prefer: Family,
+    connect: impl Fn(SocketAddr) -> F,
+) -> Result<T, TransportError>
+where
+    F: Future<Output = Result<T, TransportError>>,
+{
+    let mut resolved = [VecDeque::new(), VecDeque::new()];
+    let mut names = FuturesUnordered::new();
+    let mut seen = HashSet::new();
+    let mut enqueue = |address: SocketAddr, queues: &mut [VecDeque<SocketAddr>; 2]| {
+        if seen.insert(address) {
+            let family = usize::from(Family::of(address.ip()) != prefer);
+            queues[family].push_back(address);
+        }
+    };
     for address in addresses {
-        if !ordered.contains(&address) {
-            ordered.push(address);
+        if let Ok(socket) = address.parse() {
+            enqueue(socket, &mut resolved);
+        } else {
+            names.push(tokio::net::lookup_host(address.as_str()));
         }
     }
-    ordered.sort_by_key(|address| Family::of(address.ip()) != prefer);
-    ordered
-}
 
-/// Connects to the first of a keeper's `addresses` that accepts: every
-/// address of the `prefer` family, then the others (each `host:port`
-/// resolved, a host name possibly to both families). The error is the
-/// last attempt's.
-pub(super) async fn dial(addresses: &[String], prefer: Family) -> io::Result<TcpStream> {
-    let mut last = None;
-    let mut resolved = Vec::new();
-    for address in addresses {
-        match tokio::net::lookup_host(address.as_str()).await {
-            Ok(found) => resolved.extend(found),
-            Err(error) => last = Some(error),
+    let mut attempts = FuturesUnordered::new();
+    let mut next_family = 0;
+    let mut next_attempt = Instant::now();
+    let mut failure = TransportError::Unreachable;
+    loop {
+        let queued = resolved.iter().any(|family| !family.is_empty());
+        if queued && (attempts.is_empty() || Instant::now() >= next_attempt) {
+            let family = if resolved[next_family].is_empty() {
+                1 - next_family
+            } else {
+                next_family
+            };
+            let address = resolved[family].pop_front().expect("ready address");
+            attempts.push(connect(address));
+            next_family = 1 - family;
+            next_attempt = Instant::now() + ATTEMPT_DELAY;
+            continue;
+        }
+        tokio::select! {
+            Some(result) = attempts.next(), if !attempts.is_empty() => {
+                match result {
+                    Ok(opened) => return Ok(opened),
+                    Err(TransportError::Unreachable) => {}
+                    Err(error) => failure = error,
+                }
+            }
+            Some(result) = names.next(), if !names.is_empty() => {
+                if let Ok(found) = result {
+                    for address in found {
+                        enqueue(address, &mut resolved);
+                    }
+                }
+            }
+            () = sleep_until(next_attempt), if queued => {}
+            else => return Err(failure),
         }
     }
-    for address in dial_order(resolved, prefer) {
-        match TcpStream::connect(address).await {
-            Ok(socket) => return Ok(socket),
-            Err(error) => last = Some(error),
-        }
-    }
-    Err(last.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "the keeper has no address")
-    }))
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::Ipv6Addr;
 
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
-    fn at(address: &str) -> SocketAddr {
-        address.parse().unwrap()
-    }
-
     #[test]
-    fn the_preferred_family_is_dialed_first_in_the_given_order() {
-        let given = vec![
-            at("[fd00::1]:1"),
-            at("10.0.0.1:1"),
-            at("[fd00::2]:1"),
-            at("10.0.0.2:1"),
-            at("10.0.0.1:1"),
-        ];
-        assert_eq!(
-            dial_order(given.clone(), Family::Ipv4),
-            vec![
-                at("10.0.0.1:1"),
-                at("10.0.0.2:1"),
-                at("[fd00::1]:1"),
-                at("[fd00::2]:1")
-            ]
-        );
-        assert_eq!(
-            dial_order(given, Family::Ipv6),
-            vec![
-                at("[fd00::1]:1"),
-                at("[fd00::2]:1"),
-                at("10.0.0.1:1"),
-                at("10.0.0.2:1")
-            ]
-        );
+    fn address_families_follow_the_dialed_ip() {
         // An IPv4-mapped IPv6 address is IPv4.
-        assert_eq!(
-            Family::of(at("[::ffff:10.0.0.1]:1").ip()),
-            Family::Ipv4
-        );
+        assert_eq!(Family::of("::ffff:10.0.0.1".parse().unwrap()), Family::Ipv4);
         assert_eq!(Family::preferred_by(None), Family::Ipv4);
         assert_eq!(
-            Family::preferred_by(Some(at("[fd00::1]:1").ip())),
+            Family::preferred_by(Some("fd00::1".parse().unwrap())),
             Family::Ipv6
         );
         assert_eq!(
@@ -215,8 +221,7 @@ mod tests {
     #[test]
     fn a_static_list_keeps_every_address_of_a_keeper() {
         let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
-        let parsed =
-            StaticDiscovery::parse(&format!("{id}@10.0.0.1:5448|[fd00::1]:5448")).unwrap();
+        let parsed = StaticDiscovery::parse(&format!("{id}@10.0.0.1:5448|[fd00::1]:5448")).unwrap();
         let keeper = KeeperId(uuid::Uuid::parse_str(id).unwrap().as_u128());
         assert_eq!(
             parsed.keepers[&keeper],
@@ -232,8 +237,17 @@ mod tests {
             (keeper, "a:1".to_owned()),
         ])
         .preferring(Family::Ipv6);
-        assert_eq!(built.keepers[&keeper], vec!["a:1".to_owned(), "b:1".to_owned()]);
+        assert_eq!(
+            built.keepers[&keeper],
+            vec!["a:1".to_owned(), "b:1".to_owned()]
+        );
         assert_eq!(built.prefer(), Family::Ipv6);
+    }
+
+    async fn tcp(address: SocketAddr) -> Result<TcpStream, TransportError> {
+        TcpStream::connect(address)
+            .await
+            .map_err(|_| TransportError::Unreachable)
     }
 
     /// A port of `ip` nothing listens on: bound, then released.
@@ -262,13 +276,15 @@ mod tests {
         let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
         for (prefer, preferred, other) in [(Family::Ipv4, v4, v6), (Family::Ipv6, v6, v4)] {
             // Both accept: the preferred family answers.
-            let first = TcpListener::bind(SocketAddr::new(preferred, 0)).await.unwrap();
+            let first = TcpListener::bind(SocketAddr::new(preferred, 0))
+                .await
+                .unwrap();
             let second = TcpListener::bind(SocketAddr::new(other, 0)).await.unwrap();
             let addresses = vec![
                 second.local_addr().unwrap().to_string(),
                 first.local_addr().unwrap().to_string(),
             ];
-            let socket = dial(&addresses, prefer).await.unwrap();
+            let socket = dial(&addresses, prefer, tcp).await.unwrap();
             assert_eq!(Family::of(socket.peer_addr().unwrap().ip()), prefer);
             let (_accepted, from) = first.accept().await.unwrap();
             assert_eq!(from, socket.local_addr().unwrap());
@@ -279,22 +295,49 @@ mod tests {
                 refused.to_string(),
                 second.local_addr().unwrap().to_string(),
             ];
-            let socket = dial(&addresses, prefer).await.unwrap();
+            let socket = dial(&addresses, prefer, tcp).await.unwrap();
             assert_eq!(socket.peer_addr().unwrap(), second.local_addr().unwrap());
             let (_accepted, from) = second.accept().await.unwrap();
             assert_eq!(from, socket.local_addr().unwrap());
         }
     }
 
-    /// With every address refusing, the dial fails with the last error; an
-    /// empty set is `NotFound`.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_attempt_and_an_identity_refusal_do_not_block_other_addresses() {
+        let silent = "127.0.0.1:1".parse::<SocketAddr>().unwrap();
+        let other_keeper = "127.0.0.2:1".parse::<SocketAddr>().unwrap();
+        let requested_keeper = "[::1]:1".parse::<SocketAddr>().unwrap();
+        let addresses = [silent, other_keeper, requested_keeper].map(|at| at.to_string());
+        let started = Instant::now();
+        let result = dial(&addresses, Family::Ipv4, |address| async move {
+            if address == silent {
+                return std::future::pending().await;
+            }
+            if address == other_keeper {
+                return Err(TransportError::Protocol("wrong keeper".into()));
+            }
+            // Let the second IPv4 candidate fail before this handshake completes.
+            tokio::time::sleep(ATTEMPT_DELAY * 2).await;
+            Ok(address)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, requested_keeper);
+        assert_eq!(started.elapsed(), ATTEMPT_DELAY * 3);
+    }
+
+    /// With every address refusing or an empty set, no keeper is reachable.
     #[tokio::test]
     async fn a_dial_fails_when_no_address_accepts() {
         let refused = closed_port(IpAddr::from([127, 0, 0, 1])).await;
-        assert!(dial(&[refused.to_string()], Family::Ipv6).await.is_err());
-        assert_eq!(
-            dial(&[], Family::Ipv4).await.unwrap_err().kind(),
-            io::ErrorKind::NotFound
+        assert!(
+            dial(&[refused.to_string()], Family::Ipv6, tcp)
+                .await
+                .is_err()
         );
+        assert!(matches!(
+            dial(&[], Family::Ipv4, tcp).await,
+            Err(TransportError::Unreachable)
+        ));
     }
 }

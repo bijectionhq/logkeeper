@@ -298,8 +298,11 @@ anything beyond the writer and in-scope requests below.
 
 Keepers optionally publish a `KeeperHint` in the registers bucket every
 third of its TTL. A hint carries every address the keeper serves at (a
-dual-stack keeper lists its IPv4 and IPv6 addresses); a node dials its
-preferred family first and falls back to the other. A zone's buckets form a binary trie over the keeper hash.
+dual-stack keeper lists its IPv4 and IPv6 addresses). Within one connection
+deadline, a node starts with its preferred available family, then staggers
+attempts across both families. The first connection that authenticates as
+the requested keeper and establishes the wire session wins. A zone's buckets
+form a binary trie over the keeper hash.
 A bucket is named by its bit prefix `hint/<cell>/<zone>/b<p>/`. Its
 `_members` summary is either a leaf of at most `MAX_BUCKET_MEMBERS` hints
 or a split containing the depth. The stable advertisement is stored at
