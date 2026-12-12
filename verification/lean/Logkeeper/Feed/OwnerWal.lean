@@ -189,7 +189,7 @@ theorem write_keeps (replay : State → Rec → Option State) {j : Journal State
         rw [replayAll_append replay r j.disk j.image j.state rep]
         exact step
     · rw [if_neg s]
-      refine ⟨fun h => by cases h, fun _ => ⟨rfl, ?_, j.state, ?_, ?_⟩⟩
+      refine ⟨fun h => (by cases h), fun _ => ⟨rfl, ?_, j.state, ?_, ?_⟩⟩
       · show j.synced ≤ (if torn = true then j.disk else j.disk ++ [r]).length
         by_cases t : torn = true
         · rw [if_pos t, len]
@@ -292,7 +292,7 @@ theorem open_binds (replay : State → Rec → Option State) {magic header : Nat
     (h : openJournal replay magic header fresh newGeneration sync (some d) = some j) :
     d.magic = magic ∧ d.header = header ∧ j.generation = d.generation ∧ j.image = d.image ∧ j.disk = d.frames ∧
       Healthy replay j := by
-  unfold openJournal at h
+  simp only [openJournal] at h
   by_cases c : d.magic = magic ∧ d.header = header
   · rw [if_pos c] at h
     cases hr : replayAll replay d.image d.frames with
@@ -314,7 +314,7 @@ theorem open_binds (replay : State → Rec → Option State) {magic header : Nat
 theorem open_refuses_foreign (replay : State → Rec → Option State) {magic header : Nat} (fresh : Nat → State)
     (newGeneration : Nat) (sync : Bool) {d : Disk State Rec} (foreign : d.magic ≠ magic ∨ d.header ≠ header) :
     openJournal replay magic header fresh newGeneration sync (some d) = none := by
-  unfold openJournal
+  simp only [openJournal]
   have c : ¬ (d.magic = magic ∧ d.header = header) := fun h => by
     rcases foreign with f | f
     · exact f h.1
@@ -324,15 +324,14 @@ theorem open_refuses_foreign (replay : State → Rec → Option State) {magic he
 theorem open_needs_sync (replay : State → Rec → Option State) {magic header : Nat} (fresh : Nat → State)
     (newGeneration : Nat) {d : Disk State Rec} (tail : d.frames ≠ [] ∨ d.torn = true) :
     openJournal replay magic header fresh newGeneration false (some d) = none := by
-  unfold openJournal
+  simp only [openJournal]
   by_cases c : d.magic = magic ∧ d.header = header
   · rw [if_pos c]
     cases replayAll replay d.image d.frames with
     | none => rfl
     | some s =>
       dsimp only
-      have u : (d.frames ≠ [] ∨ d.torn = true) ∧ false = false := ⟨tail, rfl⟩
-      rw [if_pos u]
+      simp [tail]
   · rw [if_neg c]
 
 /-- The file a journal leaves behind. -/

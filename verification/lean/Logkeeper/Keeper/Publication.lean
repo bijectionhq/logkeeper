@@ -66,17 +66,17 @@ def applyAdvance (f : AdvanceFrame) (replay : Replay) (advanceCovered : Bool) : 
 /-- A checkpointed slot image does not suppress a verified advance whose
 own shard image does not cover it. -/
 theorem slot_coverage_keeps_verified_advance {f : AdvanceFrame}
-    (roots : f.frameMatches = true) (seal : f.sealVerifies = true) (fits : f.recordFits = true) :
+    (roots : f.frameMatches = true) («seal» : f.sealVerifies = true) (fits : f.recordFits = true) :
     applyAdvance f .slotCovered false = .ok true := by
-  simp [applyAdvance, checkFrame, recordAdvance, roots, seal, fits]
+  simp [applyAdvance, checkFrame, recordAdvance, roots, «seal», fits]
 
 /-- A slot-covered frame publishes an advance only after its plaintext roots
 and its seal verify, and only when no advance image covers it. -/
 theorem slot_covered_advance_is_checked {f : AdvanceFrame} {advanceCovered : Bool}
     (recorded : applyAdvance f .slotCovered advanceCovered = .ok true) :
     f.frameMatches = true ∧ f.sealVerifies = true ∧ advanceCovered = false ∧ f.recordFits = true := by
-  obtain ⟨slot, roots, seal, fits⟩ := f
-  cases roots <;> cases seal <;> cases advanceCovered <;> cases fits <;>
+  obtain ⟨slot, roots, «seal», fits⟩ := f
+  cases roots <;> cases «seal» <;> cases advanceCovered <;> cases fits <;>
     simp [applyAdvance, checkFrame, recordAdvance] at recorded ⊢
 
 /-- The commit worker's `flush` applies with `Replay::All` and no advance
@@ -84,14 +84,14 @@ coverage: the advance is published exactly when its slot event applies. -/
 theorem flush_records_applied_advance {f : AdvanceFrame}
     (recorded : applyAdvance f .all false = .ok true) :
     f.slotApplies = true ∧ f.recordFits = true := by
-  obtain ⟨slot, roots, seal, fits⟩ := f
+  obtain ⟨slot, roots, «seal», fits⟩ := f
   cases slot <;> cases fits <;> simp [applyAdvance, checkFrame, recordAdvance] at recorded ⊢
 
 theorem advance_coverage_records_nothing (f : AdvanceFrame) (replay : Replay) :
     applyAdvance f replay true ≠ .ok true := by
   intro recorded
-  obtain ⟨slot, roots, seal, fits⟩ := f
-  cases replay <;> cases slot <;> cases roots <;> cases seal <;>
+  obtain ⟨slot, roots, «seal», fits⟩ := f
+  cases replay <;> cases slot <;> cases roots <;> cases «seal» <;>
     simp [applyAdvance, checkFrame, recordAdvance] at recorded
 
 /-! ## The commit worker -/
@@ -149,19 +149,19 @@ theorem initial_inv (durable : List E) : Inv (Committer.initial durable) := by
 
 theorem step_inv {before after : Committer E} (inv : Inv before) (step : Step before after) : Inv after := by
   cases step with
-  | enqueue s e open_ => exact inv
-  | detach s idle applied open_ => exact inv
-  | syncOk s applied open_ =>
+  | enqueue e open_ => exact inv
+  | detach idle applied open_ => exact inv
+  | syncOk applied open_ =>
     simp only [Inv] at inv ⊢
     rw [applied, List.append_nil] at inv
     rw [inv]
-  | latchFailure s => exact inv
-  | applyOne s e rest next =>
+  | latchFailure => exact inv
+  | applyOne e rest next =>
     simp only [Inv] at inv ⊢
     rw [next] at inv
     rw [← inv]
     simp
-  | retain s floor => exact inv
+  | retain floor => exact inv
 
 theorem reach_inv {start s : Committer E} (init : Inv start) (run : Reach start s) : Inv s := by
   induction run with
@@ -210,12 +210,12 @@ theorem staging_leaves_publication {before after : Committer E} (step : Step bef
     (notPublish : ∀ e rest, before.applying = e :: rest → after.published ≠ before.published ++ [e]) :
     after.published = before.published := by
   cases step with
-  | enqueue s e open_ => rfl
-  | detach s idle applied open_ => rfl
-  | syncOk s applied open_ => rfl
-  | latchFailure s => rfl
-  | applyOne s e rest next => exact (notPublish e rest next rfl).elim
-  | retain s floor => rfl
+  | enqueue e open_ => rfl
+  | detach idle applied open_ => rfl
+  | syncOk applied open_ => rfl
+  | latchFailure => rfl
+  | applyOne e rest next => exact (notPublish e rest next rfl).elim
+  | retain floor => rfl
 
 /-! ## The witness signer -/
 

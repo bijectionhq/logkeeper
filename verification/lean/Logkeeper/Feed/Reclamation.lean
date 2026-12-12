@@ -159,7 +159,7 @@ theorem ShardOk.pushed {high t : Nat} {timeOf : Nat → Nat} {o : Option Shard}
 
 theorem Inv.next {s s' : Feed} (h : Inv s) (st : Step s s') : Inv s' := by
   cases st with
-  | record _ k t later =>
+  | record k t later =>
     refine ⟨Nat.le_succ_of_le h.retired_le, fun j sh hj => ?_, fun x hx hle => ?_⟩
     · by_cases e : j = k
       · have hj' : s.update k (some (pushed (s.shards k) (s.high + 1) t)) j = _ := hj
@@ -174,8 +174,9 @@ theorem Inv.next {s s' : Feed} (h : Inv s) (st : Step s s') : Inv s' := by
       · rw [if_pos e]
         exact Nat.le_refl _
       · rw [if_neg e]
+        have upper : x ≤ s.high + 1 := hle
         exact Nat.le_trans (h.time_le x hx (by omega)) later
-  | evict _ k sh0 x rest hk first =>
+  | evict k sh0 x rest hk first =>
     refine ⟨h.retired_le, fun j sh hj => ?_, h.time_le⟩
     by_cases e : j = k
     · have hj' : s.update k (some ⟨x, rest, sh0.lastAt⟩) j = some sh := hj
@@ -194,7 +195,7 @@ theorem Inv.next {s s' : Feed} (h : Inv s) (st : Step s s') : Inv s' := by
     · have hj' : s.update k (some ⟨x, rest, sh0.lastAt⟩) j = some sh := hj
       rw [update_ne e] at hj'
       exact h.shard j sh hj'
-  | retire _ k t sh0 later hk _ _ =>
+  | retire k t sh0 later hk _ _ =>
     refine ⟨Nat.max_le.mpr ⟨h.retired_le, (h.shard k sh0 hk).floor_le⟩, fun j sh hj => ?_,
       fun x hx hle => Nat.le_trans (h.time_le x hx hle) later⟩
     by_cases e : j = k
@@ -204,7 +205,7 @@ theorem Inv.next {s s' : Feed} (h : Inv s) (st : Step s s') : Inv s' := by
     · have hj' : s.update k none j = some sh := hj
       rw [update_ne e] at hj'
       exact h.shard j sh hj'
-  | tick _ t later =>
+  | tick t later =>
     exact ⟨h.retired_le, h.shard, fun x hx hle => Nat.le_trans (h.time_le x hx hle) later⟩
 
 theorem Steps.inv {s s' : Feed} (h : Inv s) (r : Steps s s') : Inv s' := by
@@ -219,7 +220,7 @@ theorem Step.retire_due {s s' : Feed} (st : Step s s') {k : Nat} {sh : Shard}
     (h : s.shards k = some sh) (gone : s'.shards k = none) :
     sh.seqs = [] ∧ sh.lastAt + retention ≤ s'.now := by
   cases st with
-  | record _ k0 t _ =>
+  | record k0 t _ =>
     by_cases e : k = k0
     · have g : s.update k0 (some (pushed (s.shards k0) (s.high + 1) t)) k = none := gone
       rw [e, update_self] at g
@@ -227,7 +228,7 @@ theorem Step.retire_due {s s' : Feed} (st : Step s s') {k : Nat} {sh : Shard}
     · have g : s.update k0 (some (pushed (s.shards k0) (s.high + 1) t)) k = none := gone
       rw [update_ne e, h] at g
       cases g
-  | evict _ k0 sh0 x rest _ _ =>
+  | evict k0 sh0 x rest _ _ =>
     by_cases e : k = k0
     · have g : s.update k0 (some ⟨x, rest, sh0.lastAt⟩) k = none := gone
       rw [e, update_self] at g
@@ -235,7 +236,7 @@ theorem Step.retire_due {s s' : Feed} (st : Step s s') {k : Nat} {sh : Shard}
     · have g : s.update k0 (some ⟨x, rest, sh0.lastAt⟩) k = none := gone
       rw [update_ne e, h] at g
       cases g
-  | retire _ k0 t sh0 _ hk empty due =>
+  | retire k0 t sh0 _ hk empty due =>
     by_cases e : k = k0
     · rw [e, hk] at h
       cases h
@@ -243,7 +244,7 @@ theorem Step.retire_due {s s' : Feed} (st : Step s s') {k : Nat} {sh : Shard}
     · have g : s.update k0 none k = none := gone
       rw [update_ne e, h] at g
       cases g
-  | tick _ t _ =>
+  | tick t _ =>
     have g : s.shards k = none := gone
     rw [h] at g
     cases g
@@ -262,7 +263,7 @@ theorem Step.high_monotone {s s' : Feed} (st : Step s s') : s.high ≤ s'.high :
 theorem Step.removed_floor_covered {s s' : Feed} (st : Step s s') {k : Nat} {sh : Shard}
     (h : s.shards k = some sh) (gone : s'.shards k = none) : sh.floor ≤ s'.retired := by
   cases st with
-  | record _ k0 t _ =>
+  | record k0 t _ =>
     by_cases e : k = k0
     · have g : s.update k0 (some (pushed (s.shards k0) (s.high + 1) t)) k = none := gone
       rw [e, update_self] at g
@@ -270,7 +271,7 @@ theorem Step.removed_floor_covered {s s' : Feed} (st : Step s s') {k : Nat} {sh 
     · have g : s.update k0 (some (pushed (s.shards k0) (s.high + 1) t)) k = none := gone
       rw [update_ne e, h] at g
       cases g
-  | evict _ k0 sh0 x rest _ _ =>
+  | evict k0 sh0 x rest _ _ =>
     by_cases e : k = k0
     · have g : s.update k0 (some ⟨x, rest, sh0.lastAt⟩) k = none := gone
       rw [e, update_self] at g
@@ -278,7 +279,7 @@ theorem Step.removed_floor_covered {s s' : Feed} (st : Step s s') {k : Nat} {sh 
     · have g : s.update k0 (some ⟨x, rest, sh0.lastAt⟩) k = none := gone
       rw [update_ne e, h] at g
       cases g
-  | retire _ k0 t sh0 _ hk _ _ =>
+  | retire k0 t sh0 _ hk _ _ =>
     by_cases e : k = k0
     · rw [e, hk] at h
       cases h
@@ -286,7 +287,7 @@ theorem Step.removed_floor_covered {s s' : Feed} (st : Step s s') {k : Nat} {sh 
     · have g : s.update k0 none k = none := gone
       rw [update_ne e, h] at g
       cases g
-  | tick _ t _ =>
+  | tick t _ =>
     have g : s.shards k = none := gone
     rw [h] at g
     cases g
@@ -318,7 +319,7 @@ theorem Step.floor_kept {s s' : Feed} (h : Inv s) (st : Step s s') {k : Nat} {sh
     (hk : s.shards k = some sh) :
     (∃ sh', s'.shards k = some sh' ∧ sh.floor ≤ sh'.floor) ∨ sh.floor ≤ s'.retired := by
   cases st with
-  | record _ k0 t _ =>
+  | record k0 t _ =>
     left
     by_cases e : k = k0
     · refine ⟨pushed (s.shards k0) (s.high + 1) t, ?_, ?_⟩
@@ -330,7 +331,7 @@ theorem Step.floor_kept {s s' : Feed} (h : Inv s) (st : Step s s') {k : Nat} {sh
     · refine ⟨sh, ?_, Nat.le_refl _⟩
       show s.update k0 _ k = _
       rw [update_ne e, hk]
-  | evict _ k0 sh0 x rest hk0 first =>
+  | evict k0 sh0 x rest hk0 first =>
     left
     by_cases e : k = k0
     · refine ⟨⟨x, rest, sh0.lastAt⟩, ?_, ?_⟩
@@ -344,7 +345,7 @@ theorem Step.floor_kept {s s' : Feed} (h : Inv s) (st : Step s s') {k : Nat} {sh
     · refine ⟨sh, ?_, Nat.le_refl _⟩
       show s.update k0 _ k = _
       rw [update_ne e, hk]
-  | retire _ k0 t sh0 _ hk0 _ _ =>
+  | retire k0 t sh0 _ hk0 _ _ =>
     by_cases e : k = k0
     · right
       rw [e, hk0] at hk
@@ -354,7 +355,7 @@ theorem Step.floor_kept {s s' : Feed} (h : Inv s) (st : Step s s') {k : Nat} {sh
       refine ⟨sh, ?_, Nat.le_refl _⟩
       show s.update k0 none k = _
       rw [update_ne e, hk]
-  | tick _ t _ => exact Or.inl ⟨sh, hk, Nat.le_refl _⟩
+  | tick t _ => exact Or.inl ⟨sh, hk, Nat.le_refl _⟩
 
 /-- No step lowers an interval's floor: a reclaimed shard's floor is kept by
 the watermark, an upper bound on the exact floor it replaces. -/
@@ -430,15 +431,16 @@ theorem stale_only_after_retention {s0 s : Feed} (h0 : Inv s0) (run : Steps s0 s
     (stale : s0.high < s.retired) : s0.now + retention ≤ s.now := by
   have key : Inv s ∧ s0.now ≤ s.now ∧ (∀ x, s0.high < x → x ≤ s.high → s0.now ≤ s.timeOf x) ∧
       (s0.high < s.retired → s0.now + retention ≤ s.now) := by
+    clear stale
     induction run with
     | refl =>
       exact ⟨h0, Nat.le_refl _, fun x hx hle => absurd hle (Nat.not_le_of_gt hx),
         fun hr => absurd h0.retired_le (Nat.not_le_of_gt hr)⟩
-    | tail _ st ih =>
+    | @tail b _ _ st ih =>
       obtain ⟨hi, hn, ht, hr⟩ := ih
       refine ⟨hi.next st, ?_⟩
       cases st with
-      | record b k t later =>
+      | record k t later =>
         refine ⟨Nat.le_trans hn later, fun x hx hle => ?_, fun hc => Nat.le_trans (hr hc) later⟩
         show s0.now ≤ (if x = b.high + 1 then t else b.timeOf x)
         by_cases e : x = b.high + 1
@@ -446,8 +448,8 @@ theorem stale_only_after_retention {s0 s : Feed} (h0 : Inv s0) (run : Steps s0 s
           exact Nat.le_trans hn later
         · rw [if_neg e]
           exact ht x hx (by change x ≤ b.high + 1 at hle; omega)
-      | evict b k sh x rest _ _ => exact ⟨hn, ht, hr⟩
-      | retire b k t sh later hk _ due =>
+      | evict k sh x rest _ _ => exact ⟨hn, ht, hr⟩
+      | retire k t sh later hk _ due =>
         refine ⟨Nat.le_trans hn later, ht, fun hc => ?_⟩
         show s0.now + retention ≤ t
         have hc' : s0.high < max b.retired sh.floor := hc
@@ -459,7 +461,7 @@ theorem stale_only_after_retention {s0 s : Feed} (h0 : Inv s0) (run : Steps s0 s
           omega
         · rw [Nat.max_eq_left (by omega)] at hc'
           exact Nat.le_trans (hr hc') later
-      | tick b t later =>
+      | tick t later =>
         exact ⟨Nat.le_trans hn later, ht, fun hc => Nat.le_trans (hr hc) later⟩
   exact key.2.2.2 stale
 
@@ -490,7 +492,7 @@ structure DInv (d : Durable) : Prop where
 
 theorem DInv.next {d d' : Durable} (h : DInv d) (st : DStep d d') : DInv d' := by
   cases st with
-  | raise _ f =>
+  | raise f =>
     refine ⟨Nat.le_trans h.disk_le (Nat.le_max_left _ _), fun v hv => ?_, fun hc => ?_⟩
     · have := h.pending_ok v hv
       exact ⟨this.1, Nat.le_trans this.2 (Nat.le_max_left _ _)⟩
@@ -501,7 +503,7 @@ theorem DInv.next {d d' : Durable} (h : DInv d) (st : DStep d d') : DInv d' := b
       show max d.mem f ≤ d.pending.getD d.disk
       rw [Nat.max_eq_left (by omega)]
       exact this
-  | snapshot _ idle =>
+  | snapshot idle =>
     refine ⟨h.disk_le, fun v hv => ?_, fun _ => ?_⟩
     · cases hd : d.dirty
       · have hv' : (if d.dirty then some d.mem else none) = some v := hv
@@ -517,9 +519,9 @@ theorem DInv.next {d d' : Durable} (h : DInv d) (st : DStep d d') : DInv d' := b
         rw [idle] at this
         simpa using this
       · simp
-  | persist _ v hv =>
+  | persist v hv =>
     have := h.pending_ok v hv
-    refine ⟨this.2, fun _ hw => by cases hw, fun hc => ?_⟩
+    refine ⟨this.2, fun _ hw => (by cases hw), fun hc => ?_⟩
     show d.mem ≤ v
     have hc' := h.clean hc
     rw [hv] at hc'

@@ -90,9 +90,9 @@ def Retired (s : EpochState) (seg : SegmentId) : Prop :=
 private theorem retired_step {before after : EpochState} {seg : SegmentId}
     (retired : Retired before seg) (step : HeadStep before after) : Retired after seg := by
   cases step with
-  | annex s => exact retired
-  | close s => exact ⟨retired.1, by simp⟩
-  | install s newSeg fresh =>
+  | annex => exact retired
+  | close => exact ⟨retired.1, by simp⟩
+  | install newSeg fresh =>
     refine ⟨List.mem_cons_of_mem _ retired.1, ?_⟩
     intro reopened
     have same : newSeg = seg := Option.some.inj reopened
@@ -242,7 +242,7 @@ theorem retirement_eviction_controls :
       settled.entries 1 = some (.fenced 7) ∧ evicted.entries 1 = none ∧
       checkWriterEpoch (.ok ⟨none, false⟩) 1 = .error .fenced ∧
       appendKeys (.ok ⟨none, false⟩) 1 (.live (4 : Nat)) false = none := by
-  decide
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem delayed_install_control :
     let observed := rememberRetiredEnd 1 empty none 1 7
@@ -250,6 +250,6 @@ theorem delayed_install_control :
       (⟨.live (4 : Nat), false⟩ : WriterLifecycle.Core Nat)
     localState.entries 1 = some (.fenced 7) ∧ localState.fifo = [1] ∧
       core.stopRequested = true ∧ WriterLifecycle.appendGate core.lifecycle false = .error .fenced := by
-  decide
+  exact ⟨rfl, rfl, rfl, rfl⟩
 
 end Logkeeper.FenceEviction

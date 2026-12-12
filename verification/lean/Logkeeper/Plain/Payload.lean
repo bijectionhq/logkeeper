@@ -12,17 +12,17 @@ def bigEndian (width n : Nat) : Bytes :=
 
 /-- The numerical digest parameters represent the 32 opaque bytes as a
 big-endian integer. The Rust digest values already have that width. -/
-def fields (seal : BatchSeal Nat) : List Bytes :=
-  [bigEndian 8 seal.last, bigEndian 8 seal.previousLast, bigEndian 32 seal.previous,
-    bigEndian 32 seal.chain, bigEndian 32 seal.plainRoot, bigEndian 8 seal.commit]
+def fields («seal» : BatchSeal Nat) : List Bytes :=
+  [bigEndian 8 «seal».last, bigEndian 8 «seal».previousLast, bigEndian 32 «seal».previous,
+    bigEndian 32 «seal».chain, bigEndian 32 «seal».plainRoot, bigEndian 8 «seal».commit]
 
-def signingBytes (segment : Nat) (seal : BatchSeal Nat) : Bytes :=
-  bigEndian 16 segment ++ (fields seal).flatten
+def signingBytes (segment : Nat) («seal» : BatchSeal Nat) : Bytes :=
+  bigEndian 16 segment ++ (fields «seal»).flatten
 
-def storedFields (seal : BatchSeal Nat) (signature : Nat) : List Bytes :=
-  fields seal ++ [bigEndian 64 signature]
+def storedFields («seal» : BatchSeal Nat) (signature : Nat) : List Bytes :=
+  fields «seal» ++ [bigEndian 64 signature]
 
-def sealBytes (seal : BatchSeal Nat) (signature : Nat) : Bytes := (storedFields seal signature).flatten
+def sealBytes («seal» : BatchSeal Nat) (signature : Nat) : Bytes := (storedFields «seal» signature).flatten
 
 def readFields : List Nat → Bytes → Option (List Bytes)
   | [], [] => some []
@@ -42,14 +42,14 @@ private theorem unpack_flatten (chunks : List Bytes) :
     simp only [List.map_cons, List.flatten_cons, readFields, if_neg (Nat.not_lt_of_ge fits),
       List.take_append_length, List.drop_append_length, ih, Option.bind_some] <;> rfl
 
-theorem stored_seal_round_trips (seal : BatchSeal Nat) (signature : Nat) :
-    decode (sealBytes seal signature) = some (storedFields seal signature) := by
-  have widths : (storedFields seal signature).map List.length = [8, 8, 32, 32, 32, 8, 64] := by
+theorem stored_seal_round_trips («seal» : BatchSeal Nat) (signature : Nat) :
+    decode (sealBytes «seal» signature) = some (storedFields «seal» signature) := by
+  have widths : (storedFields «seal» signature).map List.length = [8, 8, 32, 32, 32, 8, 64] := by
     simp [storedFields, fields, bigEndian]
-  simpa only [widths, decode, sealBytes] using unpack_flatten (storedFields seal signature)
+  simpa only [widths, decode, sealBytes] using unpack_flatten (storedFields «seal» signature)
 
-theorem byte_widths (segment : Nat) (seal : BatchSeal Nat) (signature : Nat) :
-    (signingBytes segment seal).length = 136 ∧ (sealBytes seal signature).length = 184 := by
+theorem byte_widths (segment : Nat) («seal» : BatchSeal Nat) (signature : Nat) :
+    (signingBytes segment «seal»).length = 136 ∧ (sealBytes «seal» signature).length = 184 := by
   simp [signingBytes, sealBytes, storedFields, fields, bigEndian]
 
 theorem v3_context_matches_writer : Logkeeper.Ideal.BatchSeal.context = batchContext := rfl

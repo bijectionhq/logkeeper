@@ -1543,7 +1543,7 @@ theorem countBelow_zero {x : Nat} : ∀ {A : List Nat}, (∀ a ∈ A, ¬ a < x) 
     rw [if_neg (h a (List.mem_cons.mpr (Or.inl rfl))),
       countBelow_zero (fun b hb => h b (List.mem_cons.mpr (Or.inr hb)))]
 
-theorem sublist_count {x : Nat} {l A : List Nat} (sub : l <+ A) :
+theorem sublist_count {x : Nat} {l A : List Nat} (sub : List.Sublist l A) :
     (∀ y ∈ l, y < x) → l.length ≤ countBelow x A := by
   induction sub with
   | slnil =>
@@ -1552,18 +1552,18 @@ theorem sublist_count {x : Nat} {l A : List Nat} (sub : l <+ A) :
   | cons a _ ih =>
     intro below
     have := ih below
-    show _ ≤ (if a < x then 1 else 0) + countBelow x _
+    show _ ≤ ((if a < x then 1 else 0) + countBelow x _)
     split <;> omega
-  | cons₂ a _ ih =>
+  | cons_cons a _ ih =>
     intro below
     have h := ih (fun y hy => below y (List.mem_cons.mpr (Or.inr hy)))
     have ha := below a (List.mem_cons.mpr (Or.inl rfl))
-    show _ + 1 ≤ (if a < x then 1 else 0) + countBelow x _
+    show (_ + 1) ≤ (if a < x then 1 else 0) + countBelow x _
     rw [if_pos ha]
     omega
 
 theorem sublist_of_sorted : ∀ {l A : List Nat}, l.Pairwise (· < ·) → A.Pairwise (· < ·) →
-    (∀ y ∈ l, y ∈ A) → l <+ A
+    (∀ y ∈ l, y ∈ A) → List.Sublist l A
   | [], _, _, _, _ => List.nil_sublist _
   | y :: _, [], _, _, sub => absurd (sub y (List.mem_cons.mpr (Or.inl rfl))) (by simp)
   | y :: ys, a :: as, sl, sA, sub => by

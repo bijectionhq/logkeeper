@@ -96,7 +96,7 @@ inductive Op where
   | drain (signer now : Nat)
 
 def Op.apply : Op → Option Record → Option Record
-  | .renew signer l => renew signer l
+  | .renew signer l => Logkeeper.Feed.SourceLease.renew signer l
   | .fence now => fenceExpired now
   | .drain signer now => completeDrain signer now
 

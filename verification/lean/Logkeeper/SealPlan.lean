@@ -26,7 +26,7 @@ namespace Logkeeper.SealPlan
 
 inductive Evidence
   | sealed (genesis : Nat) (cert : Nat)
-  | committed (seal : Nat)
+  | committed («seal» : Nat)
 deriving DecidableEq
 
 structure Checkpoint where
@@ -95,7 +95,7 @@ inductive Predecessor
   | empty
   | checkpoint (cp : Checkpoint)
   | root (digest through chain : Nat) (basis : RootBasis)
-  | segment (id base last members chain : Nat) (seal : Option Nat) (fence : Nat)
+  | segment (id base last members chain : Nat) («seal» : Option Nat) (fence : Nat)
       (checkpoint : Option Checkpoint)
 deriving DecidableEq
 
@@ -122,7 +122,7 @@ deriving DecidableEq
 
 structure Recovery where
   cut : Cut
-  seal : Option Nat
+  «seal» : Option Nat
   cert : Nat
 
 inductive Outcome
@@ -212,7 +212,7 @@ def fencedSuccessor (F : Fns) (s : Segment) (t : Transition) (next : Next) (r : 
     (fetched : Option Nat) : Option Planned :=
   match t, next with
   | .install base, .hot cp =>
-    some (.install base (.segment s.id s.base r.cut.through s.members r.cut.chain r.seal r.cert cp)
+    some (.install base (.segment s.id s.base r.cut.through s.members r.cut.chain r.«seal» r.cert cp)
       r.cut.masking)
   | .park through, .park root chain masking =>
     some (.commit (.cold root
@@ -331,28 +331,16 @@ theorem fence_only_unfenced_hot {F : Fns} {current : Head} {next : Next} {t : Tr
     · cases h
   · unfold fencedSuccessor at h
     split at h
-    · cases h
-    · cases h
-    · obtain ⟨_, e⟩ := map_commit_only h
-      cases e
-    · cases h
-    · cases h
-    · cases h
+    all_goals first | cases h | obtain ⟨_, e⟩ := map_commit_only h; cases e
   · split at h
     · split at h
       · obtain ⟨_, e⟩ := map_commit_only h
-      cases e
+        cases e
       · cases h
     · cases h
   · unfold coldSuccessor at h
     split at h
-    · cases h
-    · obtain ⟨_, e⟩ := map_commit_only h
-      cases e
-    · cases h
-    · cases h
-    · cases h
-    · cases h
+    all_goals first | cases h | obtain ⟨_, e⟩ := map_commit_only h; cases e
   · cases h
 
 /-- A birth lookup is requested only for a Hot head declared lost without
@@ -368,30 +356,18 @@ theorem find_birth_only_uncheckpointed_loss {F : Fns} {current : Head} {next : N
   · split at h <;> cases h
   · unfold fencedSuccessor at h
     split at h
-    · cases h
-    · cases h
-    · obtain ⟨_, e⟩ := map_commit_only h
-      cases e
-    · cases h
-    · cases h
-    · cases h
+    all_goals first | cases h | obtain ⟨_, e⟩ := map_commit_only h; cases e
   · split at h
     · split at h
       · obtain ⟨_, e⟩ := map_commit_only h
-      cases e
+        cases e
       · cases h
         try subst_vars
         exact ⟨rfl, rfl, _, rfl, rfl⟩
     · cases h
   · unfold coldSuccessor at h
     split at h
-    · cases h
-    · obtain ⟨_, e⟩ := map_commit_only h
-      cases e
-    · cases h
-    · cases h
-    · cases h
-    · cases h
+    all_goals first | cases h | obtain ⟨_, e⟩ := map_commit_only h; cases e
   · cases h
 
 /-! ## Hot install -/
@@ -400,7 +376,7 @@ theorem find_birth_only_uncheckpointed_loss {F : Fns} {current : Head} {next : N
 theorem hot_install_inherits (F : Fns) (s : Segment) (base : Nat) (cp : Option Checkpoint)
     (r : Recovery) (fetched : Option Nat) :
     successor F (.hot s) (.hot cp) (.install base) (.fenced r) fetched =
-      some (.install base (.segment s.id s.base r.cut.through s.members r.cut.chain r.seal r.cert cp)
+      some (.install base (.segment s.id s.base r.cut.through s.members r.cut.chain r.«seal» r.cert cp)
         r.cut.masking) := rfl
 
 /-! ## Park -/
@@ -526,20 +502,23 @@ theorem cold_lost_end_admitted (F : Fns) (evOk : Nat → Bool) (root : Nat) (dur
   · have h' : some (Planned.commit
         (.ended cut.through (some root) cut.chain (.lost durable ev) (.moved dest) cut.masking)) =
         some (.commit hd) := h
-    cases h'
-    refine ⟨_, rfl, ?_⟩
+    have same := Planned.commit.inj (Option.some.inj h')
+    subst hd
+    refine ⟨⟨.moved dest, rfl⟩, ?_⟩
     simp [endRules, EndCause.isLost, RootBasis.isLost, evidenceOk, evTrue, rootOk]
   · have h' : some (Planned.commit
         (.ended cut.through (some root) cut.chain (.lost durable ev) (.terminal none memo) cut.masking)) =
         some (.commit hd) := h
-    cases h'
-    refine ⟨_, rfl, ?_⟩
+    have same := Planned.commit.inj (Option.some.inj h')
+    subst hd
+    refine ⟨⟨.terminal none memo, rfl⟩, ?_⟩
     simp [endRules, EndCause.isLost, RootBasis.isLost, evidenceOk, evTrue, rootOk]
   · have h' : some (Planned.commit
         (.ended cut.through (some root) cut.chain (.lost durable ev) (.splitEnd successors) cut.masking)) =
         some (.commit hd) := h
-    cases h'
-    refine ⟨_, rfl, ?_⟩
+    have same := Planned.commit.inj (Option.some.inj h')
+    subst hd
+    refine ⟨⟨.splitEnd successors, rfl⟩, ?_⟩
     simp [endRules, EndCause.isLost, RootBasis.isLost, evidenceOk, evTrue, rootOk]
 
 /-! ## Reroot -/
@@ -710,16 +689,16 @@ inductive Records : Predecessor → DurablePoint → Prop
   | parked (cp : Checkpoint) : Records (.checkpoint cp) (.checkpoint cp)
   | root (digest through chain : Nat) (basis : RootBasis) :
       Records (.root digest through chain basis) (rootPoint basis)
-  | handover (id base last members chain : Nat) (seal : Option Nat) (fence : Nat) (cp : Checkpoint) :
-      Records (.segment id base last members chain seal fence (some cp)) (.checkpoint cp)
+  | handover (id base last members chain : Nat) («seal» : Option Nat) (fence : Nat) (cp : Checkpoint) :
+      Records (.segment id base last members chain «seal» fence (some cp)) (.checkpoint cp)
 
 inductive Walked (fetch : Nat → Nat → Option Predecessor) : Predecessor → Predecessor → Prop
   | here (q : Predecessor) : Walked fetch q q
   | older {q q'' q' : Predecessor} {id members : Nat} :
       step q = .fetch id members → fetch id members = some q'' → Walked fetch q'' q' → Walked fetch q q'
 
-theorem unrecorded_volatile_end {id base last members chain : Nat} {seal : Option Nat} {fence : Nat}
-    {p : DurablePoint} : ¬ Records (.segment id base last members chain seal fence none) p := by
+theorem unrecorded_volatile_end {id base last members chain : Nat} {«seal» : Option Nat} {fence : Nat}
+    {p : DurablePoint} : ¬ Records (.segment id base last members chain «seal» fence none) p := by
   intro r
   cases r
 
@@ -737,7 +716,7 @@ theorem step_found_records {q : Predecessor} {p : DurablePoint} (h : step q = .f
     have h' : Lookup.found (rootPoint basis) = .found p := h
     cases h'
     exact .root digest through chain basis
-  | segment id base last members chain seal fence cp =>
+  | segment id base last members chain «seal» fence cp =>
     cases cp with
     | none =>
       have h' : Lookup.fetch id members = .found p := h
@@ -745,7 +724,7 @@ theorem step_found_records {q : Predecessor} {p : DurablePoint} (h : step q = .f
     | some cp =>
       have h' : Lookup.found (.checkpoint cp) = .found p := h
       cases h'
-      exact .handover id base last members chain seal fence cp
+      exact .handover id base last members chain «seal» fence cp
 
 /-- The walk settles on `Empty` or on a point some walked predecessor
 records: never a lost segment's volatile end. -/

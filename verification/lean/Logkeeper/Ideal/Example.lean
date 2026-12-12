@@ -22,6 +22,7 @@ def ck : Checkpoint Nat Nat := ⟨1, 7, fun _ => 7, .sealed 1⟩
 
 theorem quorum_two : Quorum g.members two := by unfold Quorum; decide
 
+set_option maxHeartbeats 1500000 in
 /-- Create `K_1`, genesis of 1, a second attempt's `K_2` lost (an orphan), wake 1, delete the
 orphan `K_2`, write, accept on two keepers, commit, fence them, terminal seal at
 `expected_end = 1`, then Drop 1: `K_1`, then the bytes. -/
@@ -47,7 +48,7 @@ theorem run :
         subst v
         change some (1 : Nat) = some 2 at hhit
         cases hhit
-      · exact hf, by decide, Nat.le_refl _⟩)
+      · exact hf, by unfold listedExpectedBefore; decide, Nat.le_refl _⟩)
   have r7 := r6.step (Step.write _ 1 7 g 4 rfl rfl)
   have r8 := r7.step (Step.accept _ 0 1 () 1 7 g rfl (by decide) rfl rfl rfl rfl (by decide) rfl)
   have r9 := r8.step (Step.accept _ 1 1 () 1 7 g rfl (by decide) rfl rfl rfl rfl (by decide) rfl)

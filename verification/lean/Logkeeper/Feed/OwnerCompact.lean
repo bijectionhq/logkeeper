@@ -510,23 +510,27 @@ theorem torn_image_refused (range : Nat → Bool) (replay : Owner → Nat → Op
     (n : Nat) (short : n < (imageFrames stream s).length) (after : List Frame)
     (cut : after = [] ∨ ∃ junk, after = Frame.torn :: junk) :
     openFile range replay stream s.owner ((imageFrames stream s).take n ++ after) = none := by
-  match n, short with
-  | 0, _ =>
+  cases n with
+  | zero =>
     rcases cut with e | ⟨junk, e⟩ <;> subst e <;> rfl
-  | 1, _ =>
-    rcases cut with e | ⟨junk, e⟩ <;> subst e <;> rfl
-  | m + 2, short =>
-    have len : (imageFrames stream s).length = (records s).length + 3 := by
-      simp only [imageFrames, imageRecs, List.length_cons, List.length_append, List.length_map,
-        List.length_singleton] <;> omega
-    have hm : m ≤ (records s).length := by omega
-    have shape : (imageFrames stream s).take (m + 2) ++ after =
-        Frame.whole (.binding stream s.owner s.generation) :: Frame.whole (.head s.high s.retired s.clock) ::
-          (imageRecs ((records s).take m) ++ after) := by
-      show (Frame.whole (.binding stream s.owner s.generation) :: Frame.whole (.head s.high s.retired s.clock) ::
-        (imageRecs (records s) ++ [Frame.whole .endMark])).take (m + 1 + 1) ++ after = _
-      rw [List.take_succ_cons, List.take_succ_cons, take_image (records s) m hm] <;> rfl
-    rw [shape, open_bound, readBody_cut range after cut] <;> rfl
+  | succ n =>
+    cases n with
+    | zero =>
+      rcases cut with e | ⟨junk, e⟩ <;> subst e <;> rfl
+    | succ m =>
+      have len : (imageFrames stream s).length = (records s).length + 3 := by
+        simp only [imageFrames, imageRecs, List.length_cons, List.length_append, List.length_map,
+          List.length_nil] <;> omega
+      have hm : m ≤ (records s).length := by
+        rw [len] at short
+        omega
+      have shape : (imageFrames stream s).take (m + 2) ++ after =
+          Frame.whole (.binding stream s.owner s.generation) :: Frame.whole (.head s.high s.retired s.clock) ::
+            (imageRecs ((records s).take m) ++ after) := by
+        show (Frame.whole (.binding stream s.owner s.generation) :: Frame.whole (.head s.high s.retired s.clock) ::
+          (imageRecs (records s) ++ [Frame.whole .endMark])).take (m + 1 + 1) ++ after = _
+        rw [List.take_succ_cons, List.take_succ_cons, take_image (records s) m hm] <;> rfl
+      rw [shape, open_bound, readBody_cut range after cut] <;> rfl
 
 /-- The active tail is truncated at an incomplete record. -/
 theorem torn_tail_truncated (replay : Owner → Nat → Option Owner) (s : Owner) (ops : List Nat) (junk : List Frame) :

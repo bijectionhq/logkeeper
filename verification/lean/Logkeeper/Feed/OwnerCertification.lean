@@ -62,7 +62,7 @@ theorem scan_spec {transition : Nat} {marks : Source → Option Nat} : ∀ (l : 
         simp [scan, ok]
       rewrite [e]
       dsimp only
-      refine ⟨by omega, by rewrite [List.length_cons]; omega, ?_⟩
+      refine ⟨Nat.succ_le_succ bounded, by simpa only [List.length_cons] using Nat.succ_le_succ within, ?_⟩
       intro x mem
       have mem' : x ∈ m :: rest.take (scan transition marks rest limit).2 := mem
       rcases List.mem_cons.mp mem' with same | inner
@@ -474,7 +474,7 @@ theorem covers : ∀ (xs ys : List Source), xs.Nodup → (∀ x ∈ xs, x ∈ ys
 theorem minTime_spec {t : Int} : ∀ {l : List Mark}, minTime l = some t →
     (∀ m ∈ l, t ≤ m.1) ∧ ∃ m ∈ l, m.1 = t := by
   intro l
-  induction l with
+  induction l generalizing t with
   | nil => intro h; simp [minTime] at h
   | cons m rest ih =>
     intro h

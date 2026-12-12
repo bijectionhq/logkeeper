@@ -35,11 +35,11 @@ def merkle (hash : HashInput C D → D) (leaves : List D) : D :=
     hash (.node (merkle hash (list.take cut)) (merkle hash (list.drop cut)))
 termination_by leaves.length
 decreasing_by
-  all_goals simp_wf
-  · have bounds := split_bounds (size := (a :: b :: rest).length) (by simp)
-    simpa only [List.length_take, Nat.min_eq_left (Nat.le_of_lt bounds.2)] using bounds.2
-  · have bounds := split_bounds (size := (a :: b :: rest).length) (by simp)
-    simp only [List.length_drop]
+  all_goals
+    simp_wf
+    have bounds := split_bounds (size := rest.length + 1 + 1) (by omega)
+    have positive := bounds.1
+    have short := bounds.2
     omega
 
 structure Input (M C : Type) where
@@ -51,16 +51,16 @@ structure Stored (B C : Type) where
   bytes : B
   commitment : C
 
-def encrypt (seal : Nat → M → B) : Nat → List (Input M C) → List (Stored B C)
+def encrypt («seal» : Nat → M → B) : Nat → List (Input M C) → List (Stored B C)
   | _, [] => []
-  | pos, input :: rest => ⟨pos, seal pos input.message, input.commitment⟩ :: encrypt seal (pos + 1) rest
+  | pos, input :: rest => ⟨pos, «seal» pos input.message, input.commitment⟩ :: encrypt «seal» (pos + 1) rest
 
 def atPositions : Nat → List C → List (Nat × C)
   | _, [] => []
   | pos, c :: rest => (pos, c) :: atPositions (pos + 1) rest
 
-theorem encrypted_commitments_match_input (seal : Nat → M → B) (pos : Nat) (records : List (Input M C)) :
-    (encrypt seal pos records).map (fun record => (record.position, record.commitment)) =
+theorem encrypted_commitments_match_input («seal» : Nat → M → B) (pos : Nat) (records : List (Input M C)) :
+    (encrypt «seal» pos records).map (fun record => (record.position, record.commitment)) =
       atPositions pos (records.map Input.commitment) := by
   induction records generalizing pos with
   | nil => rfl
@@ -82,17 +82,17 @@ def batchEnd (hash : HashInput C D → D) (step : D → B → D) (pos : Nat) (pr
     merkle hash (stored.map (fun record => hash (.leaf record.position record.commitment)))⟩
 
 theorem honest_append_signs_ordered_commitments (hash : HashInput C D → D) (step : D → B → D)
-    (seal : Nat → M → B) (pos : Nat) (previous : D) (records : List (Input M C)) :
-    let stored := encrypt seal pos records
+    («seal» : Nat → M → B) (pos : Nat) (previous : D) (records : List (Input M C)) :
+    let stored := encrypt «seal» pos records
     let batch := batchEnd hash step pos previous stored
     batch.previousLast = pos - 1 ∧ batch.last = pos + records.length - 1 ∧
     batch.previous = previous ∧
     batch.chain = stored.foldl (fun digest record => step digest record.bytes) previous ∧
     batch.plainRoot = merkle hash ((atPositions pos (records.map Input.commitment)).map
       (fun entry => hash (.leaf entry.1 entry.2))) := by
-  have order := encrypted_commitments_match_input seal pos records
+  have order := encrypted_commitments_match_input «seal» pos records
   have sameLength := congrArg List.length order
-  have length : (encrypt seal pos records).length = records.length := by
+  have length : (encrypt «seal» pos records).length = records.length := by
     simp only [List.length_map] at sameLength
     have positionsLength (i : Nat) (cs : List C) : (atPositions i cs).length = cs.length := by
       induction cs generalizing i <;> simp [atPositions, *]

@@ -75,15 +75,15 @@ private theorem record_without_eviction (w : Window E) (limit : Nat) (entry : E)
 
 /-- Loading the manifest starts with the saved floor and appends the saved
 ordered entries. The saved count is already within the configured bound. -/
-theorem load_manifest (floor limit : Nat) (prefix suffix : List E)
-    (fits : prefix.length + suffix.length ≤ limit) :
-    replay ⟨floor, prefix⟩ limit (suffix.map Change.append) = ⟨floor, prefix ++ suffix⟩ := by
-  induction suffix generalizing prefix with
+theorem load_manifest (floor limit : Nat) («prefix» suffix : List E)
+    (fits : «prefix».length + suffix.length ≤ limit) :
+    replay ⟨floor, «prefix»⟩ limit (suffix.map Change.append) = ⟨floor, «prefix» ++ suffix⟩ := by
+  induction suffix generalizing «prefix» with
   | nil => simp [replay]
   | cons entry rest ih =>
-    have cap : prefix.length + 1 ≤ limit := by simp at fits; omega
-    have length : (prefix ++ [entry]).length + rest.length ≤ limit := by simp at fits ⊢; omega
-    change replay ((Window.mk floor prefix).record limit entry) limit (rest.map Change.append) = _
+    have cap : «prefix».length + 1 ≤ limit := by simp at fits; omega
+    have length : («prefix» ++ [entry]).length + rest.length ≤ limit := by simp at fits ⊢; omega
+    change replay ((Window.mk floor «prefix»).record limit entry) limit (rest.map Change.append) = _
     rw [record_without_eviction _ _ _ cap, ih _ length]
     simp [List.append_assoc]
 

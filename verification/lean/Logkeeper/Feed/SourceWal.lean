@@ -290,21 +290,21 @@ theorem Inv.ahead {x : Sys} (h : Inv x) (as : List Assign) : Inv (aheadF x as) :
 theorem Inv.commitWith {x : Sys} {as : List Assign} {through : Nat} (h : Inv x)
     (fresh : ∀ p ∈ zipSeq x.disk.head.high as, x.disk.head.offset < p.2.offset ∧ p.2.offset ≤ through)
     (asc : ∀ p ∈ zipSeq x.disk.head.high as, ∀ q ∈ zipSeq x.disk.head.high as, p.1 < q.1 → p.2.offset < q.2.offset)
-    (forward : x.disk.head.offset ≤ through) : Inv (commitWith x as through) := by
-  have old : ∀ s, s ≤ x.disk.head.high → (commitWith x as through).num s = x.num s :=
+    (forward : x.disk.head.offset ≤ through) : Inv (Logkeeper.Feed.SourceWal.commitWith x as through) := by
+  have old : ∀ s, s ≤ x.disk.head.high → (Logkeeper.Feed.SourceWal.commitWith x as through).num s = x.num s :=
     fun s hs => writeSlots_below as x.num x.disk.head.high s hs
-  have oldSlot : ∀ s, s ≤ x.disk.head.high → (commitWith x as through).disk.slots s = x.disk.slots s :=
+  have oldSlot : ∀ s, s ≤ x.disk.head.high → (Logkeeper.Feed.SourceWal.commitWith x as through).disk.slots s = x.disk.slots s :=
     fun s hs => writeSlots_below as x.disk.slots x.disk.head.high s hs
-  have new : ∀ s b, x.disk.head.high < s → (commitWith x as through).num s = some b →
+  have new : ∀ s b, x.disk.head.high < s → (Logkeeper.Feed.SourceWal.commitWith x as through).num s = some b →
       (s, b) ∈ zipSeq x.disk.head.high as := by
     intro s b hs hb
     by_cases top : s ≤ x.disk.head.high + as.length
     · obtain ⟨c, hc⟩ := zipSeq_cover as x.disk.head.high s hs top
-      have e : (commitWith x as through).num s = some c := writeSlots_zip as x.num x.disk.head.high (s, c) hc
+      have e : (Logkeeper.Feed.SourceWal.commitWith x as through).num s = some c := writeSlots_zip as x.num x.disk.head.high (s, c) hc
       rw [e] at hb
       cases hb
       exact hc
-    · have e : (commitWith x as through).num s = x.num s :=
+    · have e : (Logkeeper.Feed.SourceWal.commitWith x as through).num s = x.num s :=
         writeSlots_above as x.num x.disk.head.high s (Nat.not_le.mp top)
       rw [e, h.beyond s hs] at hb
       cases hb
@@ -312,7 +312,7 @@ theorem Inv.commitWith {x : Sys} {as : List Assign} {through : Nat} (h : Inv x)
     fun s hs => ?_, fun s h1 h2 => ?_, fun s t a b st ha hb => ?_, fun s a ha => ?_, fun s a hs ha => ?_,
     Nat.le_refl _⟩
   · have hs' : x.disk.head.high + as.length < s := hs
-    have e : (commitWith x as through).num s = x.num s := writeSlots_above as x.num x.disk.head.high s hs'
+    have e : (Logkeeper.Feed.SourceWal.commitWith x as through).num s = x.num s := writeSlots_above as x.num x.disk.head.high s hs'
     rw [e]
     exact h.beyond s (by omega)
   · have h1' : x.disk.head.floor < s := h1
@@ -321,9 +321,9 @@ theorem Inv.commitWith {x : Sys} {as : List Assign} {through : Nat} (h : Inv x)
     · rw [oldSlot s low, old s low]
       exact h.live s h1' low
     · obtain ⟨c, hc⟩ := zipSeq_cover as x.disk.head.high s (Nat.not_le.mp low) h2'
-      have e1 : (commitWith x as through).disk.slots s = some c :=
+      have e1 : (Logkeeper.Feed.SourceWal.commitWith x as through).disk.slots s = some c :=
         writeSlots_zip as x.disk.slots x.disk.head.high (s, c) hc
-      have e2 : (commitWith x as through).num s = some c := writeSlots_zip as x.num x.disk.head.high (s, c) hc
+      have e2 : (Logkeeper.Feed.SourceWal.commitWith x as through).num s = some c := writeSlots_zip as x.num x.disk.head.high (s, c) hc
       rw [e1, e2]
       exact ⟨rfl, Option.some_ne_none c⟩
   · by_cases tl : t ≤ x.disk.head.high
@@ -452,7 +452,9 @@ theorem Inv.search {x : Sys} {raw : Nat} (h : Inv x) (within : raw ≤ x.disk.he
   have sh := h.le_high ha
   have c := r4 s hs sh
   have ls := (h.live s (Nat.lt_of_le_of_lt r1 hs) sh).1
-  have o : offOf x.disk.slots s = a.offset := by simp [offOf, ls, ha]
+  have o : offOf x.disk.slots s = a.offset := by
+    change x.num s = some a at ha
+    simp [offOf, ls, ha]
   show raw < a.offset
   rw [← o]
   exact c
@@ -469,11 +471,11 @@ theorem Inv.unlink {P : Nat} {x : Sys} {p : Nat} (h : Inv x) (covered : p < x.di
 
 theorem Inv.next {P : Nat} {x y : Sys} (h : Inv x) (st : Step P x y) : Inv y := by
   cases st with
-  | ahead _ as => exact h.ahead as
-  | commit _ obs through fresh ascending forward => exact h.commitWith fresh ascending forward
-  | gap _ raw lost _ => exact h.gap lost
-  | search _ raw _ within => exact h.search within
-  | unlink _ p covered => exact h.unlink covered
+  | ahead as => exact h.ahead as
+  | commit obs through fresh ascending forward => exact h.commitWith fresh ascending forward
+  | gap raw lost _ => exact h.gap lost
+  | search raw _ within => exact h.search within
+  | unlink p covered => exact h.unlink covered
 
 theorem Steps.inv {P : Nat} {x y : Sys} (h : Inv x) (r : Steps P x y) : Inv y := by
   induction r with
@@ -522,8 +524,8 @@ theorem Step.num_stable {P : Nat} {x y : Sys} (h : Inv x) (st : Step P x y) :
   intro s hs
   cases st with
   | ahead => rfl
-  | commit _ obs through _ _ _ => exact writeSlots_below _ x.num _ s hs
-  | gap _ raw _ _ =>
+  | commit obs through _ _ _ => exact writeSlots_below _ x.num _ s hs
+  | gap raw _ _ =>
     show (if s = x.disk.head.high + 1 then none else x.num s) = x.num s
     rw [if_neg (by omega)]
   | search => rfl
@@ -576,8 +578,8 @@ theorem Step.floor_monotone {P : Nat} {x y : Sys} (h : Inv x) (st : Step P x y) 
   cases st with
   | ahead => exact ⟨Nat.le_refl _, Nat.le_refl _⟩
   | commit => exact ⟨Nat.le_refl _, Nat.le_refl _⟩
-  | gap _ raw _ newer => exact ⟨Nat.le_succ_of_le h.floor_le, Nat.le_of_lt newer⟩
-  | search _ raw newer _ =>
+  | gap raw _ newer => exact ⟨Nat.le_succ_of_le h.floor_le, Nat.le_of_lt newer⟩
+  | search raw newer _ =>
     exact ⟨(search_spec (offOf x.disk.slots) raw (x.disk.head.high - x.disk.head.floor) x.disk.head.floor
       x.disk.head.high (Nat.le_refl _) h.floor_le h.off_mono).1, Nat.le_of_lt newer⟩
   | unlink => exact ⟨Nat.le_refl _, Nat.le_refl _⟩

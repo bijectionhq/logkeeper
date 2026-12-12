@@ -318,7 +318,7 @@ theorem heldStreams_some {r : Routes} : ∀ {held seen hs : List Stream}, heldSt
     intro seen hs h
     have e : hs = [] := (Option.some.inj h).symm
     subst e
-    exact ⟨fun _ m => by cases m, fun _ m => by cases m⟩
+    exact ⟨fun _ m => (by cases m), fun _ m => by cases m⟩
   | cons st0 rest ih =>
     intro seen hs h
     have step : heldStreams r seen (st0 :: rest) =

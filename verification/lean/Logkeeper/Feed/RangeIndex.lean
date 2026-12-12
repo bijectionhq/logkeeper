@@ -710,8 +710,8 @@ theorem rangeOk_strip {start : List Nat} {stop : Option (List Nat)} (h : RangeOk
             have e2 : stripStop (some (f0 :: fs)) b = some fs := by simp [stripStop, hfb]
             rw [e1]
             rw [e2] at he
-            cases he
             have hl := (lexLt_cons_cons s f0 ss fs).mp (h (f0 :: fs) rfl (by simp) (by simp))
+            rw [← Option.some.inj he]
             rcases hl with hl | ⟨_, hl⟩
             · omega
             · exact hl
@@ -843,7 +843,7 @@ def childVal (t : Trie) (p : List Nat) (b : Nat) : Nat :=
 
 /-- `children.values().map(|c| c.max_floor).fold(self.floor, u64::max)`; an
 absent byte adds 0, which leaves the maximum unchanged. -/
-def childMax (t : Trie) (p : List Nat) (floor : Nat) : Nat :=
+@[irreducible] def childMax (t : Trie) (p : List Nat) (floor : Nat) : Nat :=
   foldMax (childVal t p) floor (List.range 256)
 
 def recompute (t : Trie) (p : List Nat) (n : Node) : Trie :=
@@ -1017,7 +1017,7 @@ theorem NodeSound.insert_above {p r : List Nat} {b : Nat} {n : Node} {seq : Nat}
     show n.onKey s ↔ upd K seq (some (p ++ b :: r)) s = some p
     by_cases h : s = seq
     · rw [h, upd_self, g.here seq, hnone]
-      exact ⟨fun e => by cases e, fun e => absurd (Option.some.inj e) (snoc_ne p b r)⟩
+      exact ⟨fun e => (by cases e), fun e => absurd (Option.some.inj e) (snoc_ne p b r)⟩
     · rw [upd_ne h]
       exact g.here s
   below s := by
@@ -1178,12 +1178,10 @@ theorem NodeSound.recompute {p : List Nat} {n : Node}
     (hfl : n.floor = F' p) (hbF : ∀ k, F' k ≠ 0 → ∀ x ∈ k, x < 256)
     (hc : ∀ b, b < 256 → Good t F' K (p ++ [b])) :
     NodeSound F' K p (n.withMax (childMax t p n.floor)) :=
-  have cm := childMax_sound hfl hbF hc
-  { floor := hfl
-    le_max := cm.1
-    max_attained := cm.2
-    here := hhere
-    below := hbelow }
+  by
+    obtain ⟨leMax, attained⟩ :=
+      childMax_sound (t := t) (F := F') (K := K) (p := p) (fl := n.floor) hfl hbF hc
+    exact ⟨hfl, leMax, attained, hhere, hbelow⟩
 
 theorem setFloorAt_good {f : Nat} {key : List Nat} (hs : Sound t F K)
     (hbF : ∀ k, updF F key f k ≠ 0 → ∀ x ∈ k, x < 256) :

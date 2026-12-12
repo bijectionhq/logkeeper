@@ -181,7 +181,10 @@ theorem zone_constructor_controls (x : Nat) (u₀ : Utf8 [] = true)
       (Zone.new Utf8 (List.replicate 255 x) u₂₅₅).isSome = true := by
   refine ⟨?_, ?_, ?_⟩
   · simp [Zone.new]
-  · simp [Zone.new, MAX_SCOPE_NAME]
-  · simp [Zone.new, MAX_SCOPE_NAME]
+  · unfold Zone.new
+    exact dite_eq_right (by rw [List.length_replicate]; decide)
+  · unfold Zone.new
+    rw [dite_eq_left (by rw [List.length_replicate]; decide)]
+    rfl
 
 end Logkeeper.ZoneDomain

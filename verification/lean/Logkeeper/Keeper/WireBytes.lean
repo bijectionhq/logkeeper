@@ -394,7 +394,7 @@ theorem Inv.initial (requests replies : Nat) : Inv (State.initial requests repli
 
 theorem Inv.next {s s' : State} (h : Inv s) (st : Step s s') : Inv s' := by
   cases st with
-  | accept _ k len req' idle hr =>
+  | accept k len req' idle hr =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [idle] at hk
@@ -403,36 +403,36 @@ theorem Inv.next {s s' : State} (h : Inv s) (st : Step s s') : Inv s' := by
     refine h.set (h.req.reserve hr) h.rep o.2 (fun _ _ => rfl) ?_
     rw [o.1, h1]
     exact ⟨Nat.zero_le _, rfl, h2⟩
-  | refuse _ k _ idle _ =>
+  | refuse k _ idle _ =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [idle] at hk
     exact h.set h.req h.rep (fun _ _ => rfl) (fun _ _ => rfl) hk
-  | chunk _ k len got n hph fits =>
+  | chunk k len got n hph fits =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [hph] at hk
     obtain ⟨_, h1, h2⟩ := hk
     exact h.set h.req h.rep (fun _ _ => rfl) (fun _ _ => rfl) ⟨fits, h1, h2⟩
-  | fail _ k len got hph =>
+  | fail k len got hph =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [hph] at hk
     obtain ⟨_, _, h2⟩ := hk
     exact h.set (h.req.release k) h.rep (fun _ hj => only_release_ne _ hj) (fun _ _ => rfl)
       ⟨only_release_self _ _, h2⟩
-  | complete _ k len hph =>
+  | complete k len hph =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [hph] at hk
     obtain ⟨_, h1, h2⟩ := hk
     exact h.set h.req h.rep (fun _ _ => rfl) (fun _ _ => rfl) ⟨h1, h2⟩
-  | detach _ k len hph =>
+  | detach k len hph =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [hph] at hk
     exact h.set h.req h.rep (fun _ _ => rfl) (fun _ _ => rfl) hk
-  | reply _ k len rlen rep' hph hr =>
+  | reply k len rlen rep' hph hr =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [hph] at hk
@@ -441,32 +441,32 @@ theorem Inv.next {s s' : State} (h : Inv s) (st : Step s s') : Inv s' := by
     refine h.set (h.req.release k) (h.rep.reserve hr) (fun _ hj => only_release_ne _ hj) o.2 ?_
     rw [only_release_self, o.1, h2]
     exact ⟨Nat.one_pos, rfl, rfl⟩
-  | replyDropped _ k len rlen rep' hph hr =>
+  | replyDropped k len rlen rep' hph hr =>
     have o := only_reserve hr
     exact h.set (h.req.release k) ((h.rep.reserve hr).release k)
       (fun _ hj => only_release_ne _ hj)
       (fun j hj => (only_release_ne rep' hj).trans (o.2 j hj))
       ⟨only_release_self _ _, only_release_self _ _⟩
-  | noRoom _ k len d rlen hph _ =>
+  | noRoom k len d rlen hph _ =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [hph] at hk
     obtain ⟨_, h2⟩ := hk
     exact h.set (h.req.release k) h.rep (fun _ hj => only_release_ne _ hj) (fun _ _ => rfl)
       ⟨only_release_self _ _, h2⟩
-  | split _ k len n hph =>
+  | split k len n hph =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [hph] at hk
     obtain ⟨_, h1, h2⟩ := hk
     exact h.set h.req h.rep (fun _ _ => rfl) (fun _ _ => rfl) ⟨Nat.succ_pos _, h1, h2⟩
-  | dropSlice _ k len n hph =>
+  | dropSlice k len n hph =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [hph] at hk
     obtain ⟨_, h1, h2⟩ := hk
     exact h.set h.req h.rep (fun _ _ => rfl) (fun _ _ => rfl) ⟨Nat.succ_pos _, h1, h2⟩
-  | dropLast _ k len hph =>
+  | dropLast k len hph =>
     have hk := h.streams k
     unfold StreamOk at hk
     rw [hph] at hk
@@ -487,11 +487,12 @@ theorem shared_budget {requests replies : Nat} {s : State} (r : Reach requests r
     total s.req.charges ≤ s.req.capacity ∧ bytesTotal s.req.charges ≤ s.req.capacity * 1024 ∧
       total s.rep.charges ≤ s.rep.capacity ∧ bytesTotal s.rep.charges ≤ s.rep.capacity * 1024 := by
   have h := r.inv
-  have q1 := h.req.conserve
-  have q2 := h.rep.conserve
+  have q1 : total s.req.charges ≤ s.req.capacity := h.req.conserve ▸ Nat.le_add_left _ _
+  have q2 : total s.rep.charges ≤ s.rep.capacity := h.rep.conserve ▸ Nat.le_add_left _ _
   have b1 := bytes_le _ h.req.covered
   have b2 := bytes_le _ h.rep.covered
-  exact ⟨by omega, by omega, by omega, by omega⟩
+  exact ⟨q1, Nat.le_trans b1 (Nat.mul_le_mul_right _ q1),
+    q2, Nat.le_trans b2 (Nat.mul_le_mul_right _ q2)⟩
 
 /-- The request is charged before its body is assembled, for its declared
 length, which bounds the received bytes. -/

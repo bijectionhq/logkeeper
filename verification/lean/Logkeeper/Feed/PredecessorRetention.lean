@@ -18,7 +18,7 @@ def routeAvailable (current : Nat) (recent : Nat → Option Int) (epoch : Nat) (
   if epoch = current then true
   else
     match recent epoch with
-    | some until => decide (now < until)
+    | some «until» => decide (now < «until»)
     | none => false
 
 inductive Reply where
@@ -120,19 +120,25 @@ theorem successors_only_after_drain {at_us : Int} {starts : List Nat} {floor hig
       unfold readLocal; rewrite [if_pos below]; rfl
     simp [closingPage, e] at served
   simp only [closingPage, readLocal_ok notBelow] at served
-  cases served
-  split at announced
-  · rename_i reached
-    refine ⟨reached.2, ?_⟩
-    rewrite [reached.2]
-    have nb : ¬ high < floor := Nat.not_lt.mpr floorBelow
-    simp [closingPage, readLocal_ok nb, filter_above_high bounded]
-  · exact absurd rfl announced
+  let pageEntries := (retained.filter (fun e => decide (cursor < e))).take limit
+  let last := pageEntries.getLast?.getD (if limit = 0 then cursor else high)
+  change Reply.page pageEntries last (if limit ≠ 0 ∧ last = high then starts else []) =
+    Reply.page entries next successors at served
+  have reached : limit ≠ 0 ∧ last = high := by
+    by_cases h : limit ≠ 0 ∧ last = high
+    · exact h
+    · rw [ite_eq_right h] at served
+      exact False.elim (announced (Reply.page.inj served).2.2.symm)
+  have nextAtHigh : next = high := (Reply.page.inj served).2.1.symm.trans reached.2
+  refine ⟨nextAtHigh, ?_⟩
+  rw [nextAtHigh]
+  have nb : ¬ high < floor := Nat.not_lt.mpr floorBelow
+  simp [closingPage, readLocal_ok nb, filter_above_high bounded]
 
 /-- An expired grace route is unavailable: the read is retried after a fresh
 route lookup, and the journal's retention decides nothing about it. -/
-theorem expired_route_is_unavailable {current epoch : Nat} {recent : Nat → Option Int} {now until : Int}
-    (old : epoch ≠ current) (grace : recent epoch = some until) (late : until ≤ now)
+theorem expired_route_is_unavailable {current epoch : Nat} {recent : Nat → Option Int} {now «until» : Int}
+    (old : epoch ≠ current) (grace : recent epoch = some «until») (late : «until» ≤ now)
     (closed : Option (Int × List Nat)) (floor high : Nat) (retained : List Nat) (cursor limit : Nat) :
     serve (routeAvailable current recent epoch now) closed floor high retained cursor limit = .unavailable := by
   have gone : routeAvailable current recent epoch now = false := by

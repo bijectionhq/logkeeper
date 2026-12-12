@@ -112,6 +112,7 @@ theorem terminal_seal_requires {s s' : Sys K W R X} (hstep : Step H d0 s s')
     rw [upd_same] at hS
     cases hS
   | _ =>
+    change s.head = .done at hd
     rw [hhot] at hd
     cases hd
 
@@ -153,6 +154,7 @@ theorem terminal_seal_requires_cold {s s' : Sys K W R X} (hstep : Step H d0 s s'
     rw [hbefore] at hh
     cases hh
   | _ =>
+    change s.head = .done at hd
     rw [hbefore] at hd
     cases hd
 

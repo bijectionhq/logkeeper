@@ -351,7 +351,8 @@ theorem forward_needs_predecessor {st : St} {q p : Nat} (h : replyOf (plan st (.
       exact Or.inl (by rw [h])
     | none =>
       by_cases c : q = s.high + 1
-      · simp [plan, hs, hl, c, replyOf] at h
+      · have lookup : lookupPos s.positions (s.high + 1) = none := c ▸ hl
+        simp [plan, hs, hl, c, replyOf, lookup] at h
         exact Or.inr ⟨c, h.symm⟩
       · simp [plan, hs, hl, c, replyOf] at h
 

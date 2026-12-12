@@ -465,13 +465,13 @@ theorem Inv.watermark {K : List Nat} {s : Owner} (h : Inv K s) (src : Nat) : Inv
 theorem Inv.next {K : List Nat} {aged : Nat → Prop} {s s' : Owner} (h : Inv K s) (st : Step K aged s s') :
     Inv K s' := by
   cases st with
-  | ingest _ src key reg hk => exact h.ingest reg hk
-  | mark _ src _ => exact h.mark src
-  | discard _ e he least => exact h.discard he least
-  | reclaim _ k empty _ => exact h.reclaim empty
-  | register _ src t _ => exact h.register src t
-  | backfill _ src f t gap _ => exact h.backfill gap
-  | watermark _ src _ => exact h.watermark src
+  | ingest src key reg hk => exact h.ingest reg hk
+  | mark src _ => exact h.mark src
+  | discard e he least => exact h.discard he least
+  | reclaim k empty _ => exact h.reclaim empty
+  | register src t _ => exact h.register src t
+  | backfill src f t gap _ => exact h.backfill gap
+  | watermark src _ => exact h.watermark src
 
 theorem Steps.inv {K : List Nat} {aged : Nat → Prop} {s s' : Owner} (h : Inv K s) (r : Steps K aged s s') :
     Inv K s' := by
@@ -612,9 +612,9 @@ theorem Step.watermarks_monotone {K : List Nat} {aged : Nat → Prop} {s s' : Ow
   | ingest => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
   | mark => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
   | discard => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
-  | reclaim _ k _ _ => exact ⟨(reclaim_contributes s k).2.1, fun a => ((reclaim_contributes s k).2.2 a).2⟩
+  | reclaim k _ _ => exact ⟨(reclaim_contributes s k).2.1, fun a => ((reclaim_contributes s k).2.2 a).2⟩
   | register => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
-  | backfill _ src f t _ _ =>
+  | backfill src f t _ _ =>
     exact ⟨Nat.le_succ_of_le h.retired_le, fun a => upd_ge (f := s.srcRetired) (k := src) (Nat.le_max_left _ _) a⟩
   | watermark => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
 
@@ -625,7 +625,7 @@ theorem Step.floor_monotone {K : List Nat} {aged : Nat → Prop} {s s' : Owner} 
   cases st with
   | ingest => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
   | mark => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
-  | discard _ e he _ =>
+  | discard e he _ =>
     have g := discard_grows h he
     refine ⟨?_, fun a => ?_⟩
     · show max s.retired (keyMax I s.ownerFloor K) ≤ max s.retired (keyMax I (discardF s e).ownerFloor K)
@@ -633,7 +633,7 @@ theorem Step.floor_monotone {K : List Nat} {aged : Nat → Prop} {s s' : Owner} 
     · show max (s.backfill a) (max (s.srcRetired a) (keyMax I (s.srcFloor a) K)) ≤
         max (s.backfill a) (max (s.srcRetired a) (keyMax I ((discardF s e).srcFloor a) K))
       exact max_mono (Nat.le_refl _) (max_mono (Nat.le_refl _) (keyMax_mono (g.2 a)))
-  | reclaim _ k _ _ =>
+  | reclaim k _ _ =>
     refine ⟨?_, fun a => ?_⟩
     · show max s.retired (keyMax I s.ownerFloor K) ≤
         max (max s.retired (s.ownerFloor k)) (keyMax I (upd s.ownerFloor k 0) K)
@@ -642,7 +642,7 @@ theorem Step.floor_monotone {K : List Nat} {aged : Nat → Prop} {s s' : Owner} 
         max (s.backfill a) (max (max (s.srcRetired a) (s.srcFloor a k)) (keyMax I (upd (s.srcFloor a) k 0) K))
       exact max_mono (Nat.le_refl _) reclaim_mono
   | register => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
-  | backfill _ src f t gap _ =>
+  | backfill src f t gap _ =>
     refine ⟨?_, fun a => ?_⟩
     · show max s.retired (keyMax I s.ownerFloor K) ≤ max (s.high + 1) (keyMax I s.ownerFloor K)
       exact max_mono (Nat.le_succ_of_le h.retired_le) (Nat.le_refl _)
@@ -671,12 +671,12 @@ theorem floor_covers {K : List Nat} {s : Owner} {I : Nat → Bool} {l : Entry} (
 theorem Step.high_monotone {K : List Nat} {aged : Nat → Prop} {s s' : Owner} (st : Step K aged s s') :
     s.high ≤ s'.high ∧ ∀ a, s.srcHigh a ≤ s'.srcHigh a := by
   cases st with
-  | ingest _ src _ _ _ => exact ⟨Nat.le_succ _, fun a => upd_succ_ge s.srcHigh src a⟩
-  | mark _ src _ => exact ⟨Nat.le_succ _, fun a => upd_succ_ge s.srcHigh src a⟩
+  | ingest src _ _ _ => exact ⟨Nat.le_succ _, fun a => upd_succ_ge s.srcHigh src a⟩
+  | mark src _ => exact ⟨Nat.le_succ _, fun a => upd_succ_ge s.srcHigh src a⟩
   | discard => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
   | reclaim => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
   | register => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
-  | backfill _ src f t gap _ => exact ⟨Nat.le_succ _, fun a => upd_ge (f := s.srcHigh) (k := src) (Nat.le_of_lt gap) a⟩
+  | backfill src f t gap _ => exact ⟨Nat.le_succ _, fun a => upd_ge (f := s.srcHigh) (k := src) (Nat.le_of_lt gap) a⟩
   | watermark => exact ⟨Nat.le_refl _, fun _ => Nat.le_refl _⟩
 
 theorem Steps.never_restart {K : List Nat} {aged : Nat → Prop} {s s' : Owner} (r : Steps K aged s s') :
@@ -1038,9 +1038,9 @@ theorem control_dropped_floor :
 /-- Reset a source high water on deleting its final observation: recompute
 it from the retained entries of the source. -/
 def discardReset (s : Owner) (e : Entry) : Owner :=
-  { discardF s e with srcHigh := upd s.srcHigh e.src
+  { discardF s e with srcHigh := (upd s.srcHigh e.src
       ((s.entries.filter (fun x => decide (x.seq ≠ e.seq) && decide (x.src = e.src))).foldr
-        (fun x m => max x.sseq m) 0) }
+        (fun x m => max x.sseq m) 0)) }
 
 def t2 : Owner := ingestF s1 0 1
 

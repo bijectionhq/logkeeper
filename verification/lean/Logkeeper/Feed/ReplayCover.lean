@@ -144,7 +144,7 @@ theorem covered_matches_restart (cut : Nat) (k : K) (fs : List (File S K)) (g : 
   cases hc : coverOf cut k fs with
   | none =>
     show false = true ↔ cut < cut ∧ g ≤ cut
-    exact ⟨fun h => by cases h, fun h => absurd h.1 (Nat.lt_irrefl cut)⟩
+    exact ⟨fun h => (by cases h), fun h => absurd h.1 (Nat.lt_irrefl cut)⟩
   | some a =>
     have lt := (cover_sound cut k fs hc).2
     show decide (g ≤ a) = true ↔ cut < a ∧ g ≤ a

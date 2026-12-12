@@ -70,7 +70,7 @@ theorem initial_inv : Inv Queue.initial where
 
 theorem step_inv {q q' : Queue} (inv : Inv q) (step : Step q q') : Inv q' := by
   cases step with
-  | decide q slot open_ =>
+  | decide slot open_ =>
     constructor
     · exact Nat.le_succ_of_le inv.durable_le
     · exact inv.published_eq
@@ -99,7 +99,7 @@ theorem step_inv {q q' : Queue} (inv : Inv q) (step : Step q q') : Inv q' := by
       rcases mem with ⟨rfl, rfl⟩ | old
       · exact Nat.le_refl _
       · exact Nat.le_succ_of_le (inv.log_le s tk old)
-  | detach q idle open_ nonempty =>
+  | detach idle open_ nonempty =>
     constructor
     · exact inv.durable_le
     · exact inv.published_eq
@@ -109,7 +109,7 @@ theorem step_inv {q q' : Queue} (inv : Inv q) (step : Step q q') : Inv q' := by
     · exact inv.ids_le
     · exact inv.covers
     · exact inv.log_le
-  | syncOk q t staged open_ =>
+  | syncOk t staged open_ =>
     have bounds := inv.frontier_ok t staged
     constructor
     · exact bounds.2
@@ -132,7 +132,7 @@ theorem step_inv {q q' : Queue} (inv : Inv q) (step : Step q q') : Inv q' := by
           rw [GroupCommit.releasing_group_preserves_newer_tickets q.ids t s later]
           exact pending
     · exact inv.log_le
-  | syncFails q t staged =>
+  | syncFails t staged =>
     constructor
     · exact inv.durable_le
     · exact inv.published_eq
@@ -202,10 +202,10 @@ theorem latched_failure_refuses {q : Queue} (failed : q.failed = true) {slot : N
   refine ⟨?_, ?_⟩
   · intro q' step
     cases step with
-    | decide _ _ open_ => rw [failed] at open_; cases open_
-    | detach _ _ _ _ => rfl
-    | syncOk _ _ _ _ => rfl
-    | syncFails _ _ _ => rfl
+    | decide _ open_ => rw [failed] at open_; cases open_
+    | detach _ _ _ => rfl
+    | syncOk _ _ _ => rfl
+    | syncFails _ _ => rfl
   · rw [failed]
     exact GroupCommit.error_releases_waiters_with_failure _ _ outstanding
 

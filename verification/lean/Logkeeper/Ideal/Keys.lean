@@ -99,7 +99,9 @@ private theorem VersionInv.advance {s s' : Sys K W R X} (h : VersionInv s)
 
 private theorem VersionInv.install_hot {s : Sys K W R X} (h : VersionInv s)
     (S : Nat) (hexp : s.CasExpected S) :
-    VersionInv { s with ver := s.ver + 1, installed := upd s.installed S (some s.now),
+    VersionInv { s with
+      ver := s.ver + 1
+      installed := upd s.installed S (some s.now)
       hotAt := upd s.hotAt s.ver (some S) } := by
   constructor
   · intro v T hT
@@ -253,7 +255,9 @@ theorem KInv.install {s s' : Sys K W R X} (h : KInv s)
 
 private theorem KInv.orphan_delete {s : Sys K W R X} (h : KInv s)
     (T : Nat) (hout : s.installed T = none) :
-    KInv { s with keys := upd s.keys T .deleted, orphan := upd s.orphan T none,
+    KInv { s with
+      keys := upd s.keys T .deleted
+      orphan := upd s.orphan T none
       now := s.now + 1 } := by
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
   refine ⟨?_, ?_, ?_, h4, h5, ?_, ?_, h8, ?_⟩
@@ -633,7 +637,7 @@ theorem ks_delete_only_by_drop_or_orphan {s s' : Sys K W R X} (hstep : Step H d0
       sr.E ≤ c.through) ∨
     (∃ T g b, s.head = .hot T ∧ s.gen T = some g ∧ s.orphan S = some b ∧ b ≤ g.base ∧
       s.installed S = none) ∨
-    (∃ wonAt expected (walk : ListedWalk s wonAt), walk.Deletable S expected) := by
+    (∃ wonAt expected, ∃ walk : ListedWalk s wonAt, walk.Deletable S expected) := by
   cases hstep with
   | createKey T k expected hab hfresh =>
     exfalso

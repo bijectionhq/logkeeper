@@ -181,7 +181,7 @@ theorem cached_is_live {c : Cache} (inv : CacheInv c) {k now : Nat} {h : Hint}
     split at answer
     next live =>
       cases answer
-      exact ⟨live, inv k s stored⟩
+      exact ⟨live, inv k _ stored⟩
     next => cases answer
 
 /-- `resolve_member` in one zone, filtered by `usable`; then `keep_hint`. -/
@@ -295,7 +295,7 @@ theorem directory_budget_is_configured {zones : List Nat} {buckets : Nat} (posit
 
 /-- `HintDiscovery::learn` after a refresh: the live hints read. -/
 def Directory.learn (d : Directory) (now : Nat) (read : List Hint) : Directory :=
-  { d with found := learn d.found (read.filter fun h => h.live now) }
+  { d with found := Logkeeper.KeeperDirectory.learn d.found (read.filter fun h => h.live now) }
 
 /-- `HintDiscovery::locate`: live cached endpoints, configured candidates,
 then member lookup over the same zones and cache. -/

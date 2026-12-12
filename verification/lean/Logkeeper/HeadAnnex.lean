@@ -77,8 +77,12 @@ theorem decoded_annex_is_bounded {declared : Nat} {bytes annex : Bytes}
 attempt's own version and nonce. A Hot installation uses its CAS version. -/
 def sealCandidate (observed : Observation H) (next : H) (nonce : Nat) (hot : Bool) : Proposal H :=
   let version := observed.record.version + 1
-  ⟨{ observed.record with head := next, version := version, nonce := nonce,
-      writerEpoch := if hot then some version else none }, observed.tag, [], [()]⟩
+  let replacement := { observed.record with
+    head := next
+    version := version
+    nonce := nonce
+    writerEpoch := if hot then some version else none }
+  ⟨replacement, observed.tag, [], [()]⟩
 
 theorem seal_carries_annex_of_matched_tag (observed live : Observation H) (next : H) (nonce : Nat)
     (hot : Bool) (binds : live.tag = observed.tag → live.record = observed.record)
@@ -139,7 +143,7 @@ inductive AnnexWrites : Record H → Record H → Prop
 theorem annex_writes_preserve_installation {old latest : Record H} (run : AnnexWrites old latest) :
     latest.nonce = old.nonce ∧ latest.writerEpoch = old.writerEpoch := by
   induction run with
-  | refl _ => exact ⟨rfl, rfl⟩
+  | refl => exact ⟨rfl, rfl⟩
   | step _ _ ih => exact ih
 
 theorem seal_settlement_survives_later_annex_writes {sent reread : Record H} (run : AnnexWrites sent reread) :

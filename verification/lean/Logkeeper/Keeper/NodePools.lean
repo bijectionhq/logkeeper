@@ -277,7 +277,7 @@ structure Inv (p : Pool) : Prop where
 
 theorem Inv.next {p p' : Pool} (h : Inv p) (s : Step p p') : Inv p' := by
   cases s with
-  | dial _ g _ asks =>
+  | dial g _ asks =>
     refine ⟨h.two, fun g' hg => ?_⟩
     cases hg
     show (current _ p.sessions).length ≤ 1
@@ -286,8 +286,8 @@ theorem Inv.next {p p' : Pool} (h : Inv p) (s : Step p p') : Inv p' := by
       exact Nat.zero_le _
     · rw [(select_expand hs).1]
       exact Nat.le_refl _
-  | abort _ g _ => exact ⟨h.two, fun _ hg => by cases hg⟩
-  | install _ g i hgate =>
+  | abort g _ => exact ⟨h.two, fun _ hg => by cases hg⟩
+  | install g i hgate =>
     refine ⟨fun g' => ?_, fun _ hg => by cases hg⟩
     show (current g' (current g p.sessions ++ [⟨i, g⟩])).length ≤ 2
     rw [current_append]
@@ -301,10 +301,10 @@ theorem Inv.next {p p' : Pool} (h : Inv p) (s : Step p p') : Inv p' := by
       have single : current g' [(⟨i, g⟩ : Session)] = [] := if_neg (fun x => e x.symm)
       rw [single]
       simp
-  | remove _ i =>
+  | remove i =>
     exact ⟨fun g => Nat.le_trans (length_current_dropId g i p.sessions) (h.two g),
       fun g hg => Nat.le_trans (length_current_dropId g i p.sessions) (h.gated g hg)⟩
-  | lease _ load => exact ⟨h.two, h.gated⟩
+  | lease load => exact ⟨h.two, h.gated⟩
 
 theorem Reach.inv {p : Pool} (r : Reach p) : Inv p := by
   induction r with
@@ -363,10 +363,10 @@ inductive EReach : Entries → Prop
 theorem EReach.inv {e : Entries} (r : EReach e) : ∀ k, e.present k = true ↔ 0 < e.refs k := by
   induction r with
   | initial => intro _; simp
-  | next _ s ih =>
+  | @next e _ _ s ih =>
     intro j
     cases s with
-    | get e k =>
+    | get k =>
       have hpres : (e.get k).present j = if j = k then true else e.present j := rfl
       have hrefs : (e.get k).refs j = if j = k then e.refs j + 1 else e.refs j := rfl
       rw [hpres, hrefs]
@@ -375,7 +375,7 @@ theorem EReach.inv {e : Entries} (r : EReach e) : ∀ k, e.present k = true ↔ 
         exact ⟨fun _ => Nat.succ_pos _, fun _ => rfl⟩
       · rw [if_neg hj, if_neg hj]
         exact ih j
-    | drop e k held =>
+    | drop k held =>
       have hpres : (e.drop k).present j =
           if j = k then (if e.refs k = 1 then false else e.present j) else e.present j := rfl
       have hrefs : (e.drop k).refs j = if j = k then e.refs j - 1 else e.refs j := rfl
@@ -384,7 +384,7 @@ theorem EReach.inv {e : Entries} (r : EReach e) : ∀ k, e.present k = true ↔ 
       · rw [if_pos hj, if_pos hj, hj]
         by_cases h1 : e.refs k = 1
         · rw [if_pos h1, h1]
-          exact ⟨fun x => by cases x, fun _ => by omega⟩
+          exact ⟨fun x => (by cases x), fun _ => by omega⟩
         · rw [if_neg h1]
           have hp := (ih k).mpr held
           exact ⟨fun _ => by omega, fun _ => hp⟩

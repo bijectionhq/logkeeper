@@ -361,11 +361,8 @@ theorem page_cursor_same_shard {j : Journal} {c : Cursor} {interval : Range} {li
   | false =>
     have other := of_decide_eq_false same
     have foreign : foreignStream j (some c) = true := by simp [foreignStream, anyCursor, other]
-    unfold readPage at h
-    split at h
-    · cases h
-    · rw [if_pos foreign] at h
-      cases h
+    simp [readPage, foreign] at h
+    split at h <;> cases h
 
 /-- A same-owner zero-limit probe returns no entries and keeps its position. -/
 theorem zero_limit_probe_keeps_position {j : Journal} {c : Cursor} {interval : Range}

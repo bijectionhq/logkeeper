@@ -82,10 +82,10 @@ def keyPayload (g : Genesis W) : Database × Nat × Nat × W × List Nat :=
 
 theorem signed_segment_binds_feed_key {D W : Type}
     (hash : Database × Nat × Nat × W × List Nat → Nat)
-    (collisionFree : ∀ a b, hash a = hash b → a = b) (seal : BatchSeal D)
+    (collisionFree : ∀ a b, hash a = hash b → a = b) («seal» : BatchSeal D)
     {a b : Genesis W}
-    (signature : seal.signedPayload a.writerKey (hash (keyPayload a)) =
-      seal.signedPayload b.writerKey (hash (keyPayload b))) : a.feedKey = b.feedKey := by
+    (signature : «seal».signedPayload a.writerKey (hash (keyPayload a)) =
+      «seal».signedPayload b.writerKey (hash (keyPayload b))) : a.feedKey = b.feedKey := by
   have hit : hash (keyPayload a) = hash (keyPayload b) :=
     congrArg (fun token : W × (String × (Nat × BatchSeal D)) => token.2.2.1) signature
   exact congrArg (fun fields : Database × Nat × Nat × W × List Nat => fields.2.1)

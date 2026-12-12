@@ -38,7 +38,8 @@ theorem exact_siblings {hash : HashInput C D → D} {sides : List Side} {start r
   induction sides generalizing start siblings with
   | nil =>
     have pair : (start, siblings) = (root, remaining) := Option.some.inj result
-    simp [congrArg Prod.snd pair]
+    have same : siblings = remaining := congrArg Prod.snd pair
+    simpa only [List.length_nil, Nat.zero_add] using congrArg List.length same
   | cons side rest ih =>
     cases siblings with
     | nil => cases result
@@ -80,8 +81,8 @@ theorem folding_binds_leaf {hash : HashInput C D → D}
     {xs ys : List D} (sides : List Side) (hx : fold hash sides a xs = some (root, []))
     (hy : fold hash sides b ys = some (root, [])) : a = b := by
   induction sides generalizing a b xs ys with
-  | nil => exact (congrArg Prod.fst (Option.some.inj hx)).trans
-      (congrArg Prod.fst (Option.some.inj hy)).symm
+  | nil =>
+    exact (congrArg Prod.fst (Option.some.inj hx)).trans (congrArg Prod.fst (Option.some.inj hy)).symm
   | cons side rest ih =>
     cases xs with
     | nil => cases hx
@@ -101,26 +102,26 @@ structure Witness (D : Type) where
   siblings : List D
 
 def Verifies (hash : HashInput C D → D) (authentic : W → Nat → BatchSeal D → Prop)
-    (header : PublicHeader W) (seal : BatchSeal D) (pos : Nat) (commitment : C) (path : Witness D) : Prop :=
-  seal.SpanValid header.base ∧ authentic header.key header.segment seal ∧
-    seal.previousLast + 1 ≤ pos ∧ pos ≤ seal.last ∧ seal.last - seal.previousLast ≤ 4096 ∧
-    path.index = pos - (seal.previousLast + 1) ∧
-    fold hash (turns (seal.last - seal.previousLast) path.index) (hash (.leaf pos commitment)) path.siblings =
-      some (seal.plainRoot, [])
+    (header : PublicHeader W) («seal» : BatchSeal D) (pos : Nat) (commitment : C) (path : Witness D) : Prop :=
+  «seal».SpanValid header.base ∧ authentic header.key header.segment «seal» ∧
+    «seal».previousLast + 1 ≤ pos ∧ pos ≤ «seal».last ∧ «seal».last - «seal».previousLast ≤ 4096 ∧
+    path.index = pos - («seal».previousLast + 1) ∧
+    fold hash (turns («seal».last - «seal».previousLast) path.index) (hash (.leaf pos commitment)) path.siblings =
+      some («seal».plainRoot, [])
 
 theorem verified_path_uses_exact_offset_and_siblings {hash : HashInput C D → D}
-    {authentic : W → Nat → BatchSeal D → Prop} {header : PublicHeader W} {seal : BatchSeal D}
+    {authentic : W → Nat → BatchSeal D → Prop} {header : PublicHeader W} {«seal» : BatchSeal D}
     {pos : Nat} {commitment : C} {path : Witness D}
-    (verified : Verifies hash authentic header seal pos commitment path) :
-    path.index = pos - (seal.previousLast + 1) ∧
-      path.siblings.length = (turns (seal.last - seal.previousLast) path.index).length := by
+    (verified : Verifies hash authentic header «seal» pos commitment path) :
+    path.index = pos - («seal».previousLast + 1) ∧
+      path.siblings.length = (turns («seal».last - «seal».previousLast) path.index).length := by
   obtain ⟨_, _, _, _, _, offset, pathCheck⟩ := verified
   exact ⟨offset, by simpa using exact_siblings pathCheck⟩
 
 theorem witness_cannot_replay_at_different_lsn {hash : HashInput C D → D}
-    {authentic : W → Nat → BatchSeal D → Prop} {header : PublicHeader W} {seal : BatchSeal D}
+    {authentic : W → Nat → BatchSeal D → Prop} {header : PublicHeader W} {«seal» : BatchSeal D}
     {a b : Nat} {c1 c2 : C} {path : Witness D}
-    (ha : Verifies hash authentic header seal a c1 path) (hb : Verifies hash authentic header seal b c2 path) :
+    (ha : Verifies hash authentic header «seal» a c1 path) (hb : Verifies hash authentic header «seal» b c2 path) :
     a = b := by
   obtain ⟨_, _, lowerA, _, _, offsetA, _⟩ := ha
   obtain ⟨_, _, lowerB, _, _, offsetB, _⟩ := hb
@@ -128,9 +129,9 @@ theorem witness_cannot_replay_at_different_lsn {hash : HashInput C D → D}
 
 theorem verified_commitment_unique {hash : HashInput C D → D}
     (collisionFree : ∀ a b, hash a = hash b → a = b)
-    {authentic : W → Nat → BatchSeal D → Prop} {header : PublicHeader W} {seal : BatchSeal D}
+    {authentic : W → Nat → BatchSeal D → Prop} {header : PublicHeader W} {«seal» : BatchSeal D}
     {pos : Nat} {a b : C} {p q : Witness D}
-    (hp : Verifies hash authentic header seal pos a p) (hq : Verifies hash authentic header seal pos b q) :
+    (hp : Verifies hash authentic header «seal» pos a p) (hq : Verifies hash authentic header «seal» pos b q) :
     a = b := by
   obtain ⟨_, _, _, _, _, ip, fp⟩ := hp
   obtain ⟨_, _, _, _, _, iq, fq⟩ := hq
@@ -145,14 +146,14 @@ theorem omitted_lsn_control (hash : C → D) (commitment : C) :
     (1 : Nat) ≠ 2 ∧ mutant 1 commitment = mutant 2 commitment := ⟨by decide, rfl⟩
 
 theorem missing_index_control {hash : HashInput C D → D}
-    {authentic : W → Nat → BatchSeal D → Prop} {header : PublicHeader W} {seal : BatchSeal D}
+    {authentic : W → Nat → BatchSeal D → Prop} {header : PublicHeader W} {«seal» : BatchSeal D}
     {pos : Nat} {commitment : C} {path : Witness D}
-    (verified : Verifies hash authentic header seal pos commitment path) :
-    ¬ Verifies hash authentic header seal pos commitment { path with index := path.index + 1 } := by
+    (verified : Verifies hash authentic header «seal» pos commitment path) :
+    ¬ Verifies hash authentic header «seal» pos commitment { path with index := path.index + 1 } := by
   intro changed
   have good := (verified_path_uses_exact_offset_and_siblings verified).1
   have wrong := (verified_path_uses_exact_offset_and_siblings changed).1
-  change path.index + 1 = pos - (seal.previousLast + 1) at wrong
+  change path.index + 1 = pos - («seal».previousLast + 1) at wrong
   omega
 
 theorem ignored_siblings_control (hash : HashInput C D → D) (root unused : D) :

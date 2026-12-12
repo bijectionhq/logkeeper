@@ -460,7 +460,7 @@ theorem clear_sync {st : Store} (sync : Sync st) {a : Int} {b : Nat} (sched : (s
     · intro h
       obtain ⟨m, other⟩ := h
       have eq : at_ = a := Option.some.inj (((sync at_ b).mp m).symm.trans sched)
-      exact (of_decide_eq_true other) (by rw [eq])
+      exact False.elim ((of_decide_eq_true other) (by rw [eq]))
     · intro h
       simp at h
   · rw [update_other _ _ here]

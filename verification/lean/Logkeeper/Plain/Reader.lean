@@ -19,14 +19,14 @@ def Slot.commits (s : Slot C D) : List C := s.trimmed ++ s.live
 /-- The held portion of `Live::batch_commits`. For an extension, the caller
 uses the same positional lookup after overlaying the incoming range. An
 empty seal uses a zero-length vector even when it ends before `genesisBase`. -/
-def spanCommits (base : Nat) (commits : List C) (seal : BatchSeal D) : Option (List C) :=
-  if seal.last = seal.previousLast then some [] else completeBatch base commits seal
+def spanCommits (base : Nat) (commits : List C) («seal» : BatchSeal D) : Option (List C) :=
+  if «seal».last = «seal».previousLast then some [] else completeBatch base commits «seal»
 
 def batchValid [DecidableEq D] (hash : HashInput C D → D) (base : Nat)
-    (commits : List C) (seal : BatchSeal D) : Bool :=
-  match spanCommits base commits seal with
+    (commits : List C) («seal» : BatchSeal D) : Bool :=
+  match spanCommits base commits «seal» with
   | none => false
-  | some batch => matchesRoot hash seal batch
+  | some batch => matchesRoot hash «seal» batch
 
 /-- The plaintext coverage gate shared by Append, Repair and replay. Other
 checks (ciphertext chain, signature and same-end conflicts) precede it. The
@@ -34,34 +34,34 @@ checks (ciphertext chain, signature and same-end conflicts) precede it. The
 def coversThrough [DecidableEq D] (hash : HashInput C D → D) (authenticated : BatchSeal D → Bool)
     (base : Nat) (commits : List C) (through : Nat) : Nat → List (BatchSeal D) → Bool
   | covered, [] => covered == through
-  | covered, seal :: rest => (authenticated seal && batchValid hash base commits seal) &&
-      (decide (seal.previousLast ≤ covered ∧ seal.last ≤ through) &&
-        coversThrough hash authenticated base commits through (max covered seal.last) rest)
+  | covered, «seal» :: rest => (authenticated «seal» && batchValid hash base commits «seal») &&
+      (decide («seal».previousLast ≤ covered ∧ «seal».last ≤ through) &&
+        coversThrough hash authenticated base commits through (max covered «seal».last) rest)
 
 theorem admitting_new_records_requires_signed_batch [DecidableEq D] {hash : HashInput C D → D}
     {authenticated : BatchSeal D → Bool} {base covered through pos : Nat} {commits : List C}
     {seals : List (BatchSeal D)} (checked : coversThrough hash authenticated base commits through covered seals = true)
     (new : covered < pos) (within : pos ≤ through) :
-    ∃ seal ∈ seals, authenticated seal = true ∧ seal.previousLast < pos ∧ pos ≤ seal.last ∧
-      batchValid hash base commits seal = true := by
+    ∃ «seal» ∈ seals, authenticated «seal» = true ∧ «seal».previousLast < pos ∧ pos ≤ «seal».last ∧
+      batchValid hash base commits «seal» = true := by
   induction seals generalizing covered with
   | nil =>
     have same : covered = through := by simpa [coversThrough] using checked
     omega
-  | cons seal rest ih =>
+  | cons «seal» rest ih =>
     have h := checked
     simp only [coversThrough, Bool.and_eq_true, decide_eq_true_eq] at h
     obtain ⟨⟨signed, root⟩, ⟨contiguous, _⟩, tail⟩ := h
-    by_cases inSeal : pos ≤ seal.last
-    · exact ⟨seal, by simp, signed, Nat.lt_of_le_of_lt contiguous new, inSeal, root⟩
-    · have newer : max covered seal.last < pos := by
+    by_cases inSeal : pos ≤ «seal».last
+    · exact ⟨«seal», by simp, signed, Nat.lt_of_le_of_lt contiguous new, inSeal, root⟩
+    · have newer : max covered «seal».last < pos := by
         exact (Nat.max_lt).mpr ⟨new, Nat.lt_of_not_ge inSeal⟩
       obtain ⟨witness, found, valid⟩ := ih tail newer
       exact ⟨witness, List.mem_cons_of_mem _ found, valid⟩
 
 def heldSealValid [DecidableEq D] (hash : HashInput C D → D) (s : Slot C D) : Option (BatchSeal D) → Bool
   | none => true
-  | some seal => if seal.last ≤ s.accepted then batchValid hash s.genesisBase s.commits seal else true
+  | some «seal» => if «seal».last ≤ s.accepted then batchValid hash s.genesisBase s.commits «seal» else true
 
 /-- `check_state_plain` visits the tip and signed watermark. Visiting an
 identical pair twice yields the same answer as the Rust duplicate filter. -/
@@ -97,18 +97,18 @@ theorem restored_tip_is_checked_when_held [DecidableEq D] {hash : HashInput C D 
 /-- Keeper pages, `plain_batch`, and the production and reference clients
 use the reconstructed commitment vector before serving a complete batch. -/
 def serve [DecidableEq D] (hash : HashInput C D → D) (base : Nat) (commits : List C)
-    (seal : BatchSeal D) : Except Refusal (List C) :=
-  match spanCommits base commits seal with
+    («seal» : BatchSeal D) : Except Refusal (List C) :=
+  match spanCommits base commits «seal» with
   | none => .error .writerFault
-  | some batch => if matchesRoot hash seal batch then .ok batch else .error .writerFault
+  | some batch => if matchesRoot hash «seal» batch then .ok batch else .error .writerFault
 
 theorem serving_checks_complete_batch [DecidableEq D] {hash : HashInput C D → D} {base : Nat}
-    {commits served : List C} {seal : BatchSeal D} (reply : serve hash base commits seal = .ok served) :
-    spanCommits base commits seal = some served ∧ matchesRoot hash seal served = true := by
-  cases h : spanCommits base commits seal with
+    {commits served : List C} {«seal» : BatchSeal D} (reply : serve hash base commits «seal» = .ok served) :
+    spanCommits base commits «seal» = some served ∧ matchesRoot hash «seal» served = true := by
+  cases h : spanCommits base commits «seal» with
   | none => simp [serve, h] at reply
   | some batch =>
-    cases root : matchesRoot hash seal batch <;> simp_all [serve, h]
+    cases root : matchesRoot hash «seal» batch <;> simp_all [serve, h]
 
 def trim (s : Slot C D) (n : Nat) : Slot C D :=
   { s with trimmed := s.trimmed ++ s.live.take n, live := s.live.drop n }

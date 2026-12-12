@@ -211,7 +211,7 @@ theorem Inv.initial : Inv svc caller (Conn.initial caller) where
 theorem Inv.next {c c' : Conn C R} (h : Inv svc caller c) (s : Step svc c c') :
     Inv svc caller c' := by
   cases s with
-  | accept _ i len fresh =>
+  | accept i len fresh =>
     have hi : ∀ b, (i, b) ∉ c.decisions := by
       have := h.streams i
       unfold StreamOk at this
@@ -229,39 +229,39 @@ theorem Inv.next {c c' : Conn C R} (h : Inv svc caller c) (s : Step svc c c') :
         rw [admitAt_self, admitAt_declared_self]
         exact And.intro hi rfl
       · exact StreamOk.frame (admitAt_ne e) (admitAt_declared_ne e) (fun _ => Iff.rfl) (h.streams j)
-  | refuse _ i _ => exact h.put trivial
-  | receive _ i len body hph complete =>
+  | refuse i _ => exact h.put trivial
+  | receive i len body hph complete =>
     have hi := h.streams i
     unfold StreamOk at hi
     rw [hph] at hi
     obtain ⟨hnd, hl⟩ := hi
     exact h.put (And.intro hnd (complete.trans hl))
-  | cancel _ i _ _ => exact h.put trivial
-  | decide _ i body hph =>
+  | cancel i _ _ => exact h.put trivial
+  | decide i body hph =>
     have hi := h.streams i
     unfold StreamOk at hi
     rw [hph] at hi
     obtain ⟨hnd, hl⟩ := hi
     refine h.decideAt hnd hl ?_
     exact Exists.intro body (And.intro (List.mem_cons.mpr (Or.inl rfl)) (by rw [h.caller_eq]))
-  | abandon _ i body hph =>
+  | abandon i body hph =>
     have hi := h.streams i
     unfold StreamOk at hi
     rw [hph] at hi
     obtain ⟨hnd, hl⟩ := hi
     exact h.put (And.intro hnd hl)
-  | finish _ i body hph =>
+  | finish i body hph =>
     have hi := h.streams i
     unfold StreamOk at hi
     rw [hph] at hi
     obtain ⟨hnd, hl⟩ := hi
     exact h.decideAt hnd hl trivial
-  | deliver _ i r hph =>
+  | deliver i r hph =>
     have hi := h.streams i
     unfold StreamOk at hi
     rw [hph] at hi
     exact h.put hi
-  | drop _ i _ _ => exact h.put trivial
+  | drop i _ _ => exact h.put trivial
 
 theorem Reach.inv {c : Conn C R} (r : Reach svc caller c) : Inv svc caller c := by
   induction r with
@@ -293,15 +293,15 @@ end Invariant
 theorem Step.frame {svc : C → List Nat → R} {c c' : Conn C R} (s : Step svc c c') :
     ∃ i, ∀ j, j ≠ i → c'.phase j = c.phase j := by
   cases s with
-  | accept _ i _ _ => exact ⟨i, fun _ hj => admitAt_ne hj⟩
-  | refuse _ i _ => exact ⟨i, fun _ hj => put_ne hj⟩
-  | receive _ i _ _ _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
-  | cancel _ i _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
-  | decide _ i _ _ => exact ⟨i, fun _ hj => decideAt_ne hj⟩
-  | abandon _ i _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
-  | finish _ i _ _ => exact ⟨i, fun _ hj => decideAt_ne hj⟩
-  | deliver _ i _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
-  | drop _ i _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
+  | accept i _ _ => exact ⟨i, fun _ hj => admitAt_ne hj⟩
+  | refuse i _ => exact ⟨i, fun _ hj => put_ne hj⟩
+  | receive i _ _ _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
+  | cancel i _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
+  | decide i _ _ => exact ⟨i, fun _ hj => decideAt_ne hj⟩
+  | abandon i _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
+  | finish i _ _ => exact ⟨i, fun _ hj => decideAt_ne hj⟩
+  | deliver i _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
+  | drop i _ _ => exact ⟨i, fun _ hj => put_ne hj⟩
 
 /-- A stream whose complete body arrived finishes with its own reply, using
 only its own steps: no hypothesis on any other stream, which may be blocked in
